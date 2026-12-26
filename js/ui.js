@@ -211,6 +211,9 @@ function saveSearchHistory(query) {
     }
 
     renderSearchHistory();
+    if (window.CloudSync && typeof window.CloudSync.schedulePush === 'function') {
+        window.CloudSync.schedulePush();
+    }
 }
 
 // 渲染最近搜索历史的增强版本
@@ -254,6 +257,9 @@ function renderSearchHistory() {
             deleteSingleSearchHistory(item.text);
             // 重新渲染搜索历史
             renderSearchHistory();
+    if (window.CloudSync && typeof window.CloudSync.schedulePush === 'function') {
+        window.CloudSync.schedulePush();
+    }
         };
         tag.appendChild(deleteButton);
 
@@ -298,6 +304,9 @@ function clearSearchHistory() {
     try {
         localStorage.removeItem(SEARCH_HISTORY_KEY);
         renderSearchHistory();
+    if (window.CloudSync && typeof window.CloudSync.schedulePush === 'function') {
+        window.CloudSync.schedulePush();
+    }
         showToast('搜索历史已清除', 'success');
     } catch (e) {
         console.error('清除搜索历史失败:', e);
@@ -500,6 +509,9 @@ function deleteHistoryItem(encodedUrl) {
 
         // 显示成功提示
         showToast('已删除该记录', 'success');
+        if (window.CloudSync && typeof window.CloudSync.schedulePush === 'function') {
+            window.CloudSync.schedulePush();
+        }
     } catch (e) {
         console.error('删除历史记录项失败:', e);
         showToast('删除记录失败', 'error');
@@ -759,6 +771,9 @@ function addToViewingHistory(videoInfo) {
 
         // 保存到本地存储
         localStorage.setItem('viewingHistory', JSON.stringify(history));
+        if (window.CloudSync && typeof window.CloudSync.schedulePush === 'function') {
+            window.CloudSync.schedulePush();
+        }
     } catch (e) {
         // console.error('保存观看历史失败:', e);
     }
@@ -771,6 +786,9 @@ function clearViewingHistory() {
         loadViewingHistory(); // 重新加载空的历史记录
         if (typeof renderContinueWatching === 'function') {
             renderContinueWatching();
+        }
+        if (window.CloudSync && typeof window.CloudSync.markHistoryCleared === 'function') {
+            window.CloudSync.markHistoryCleared();
         }
         showToast('观看历史已清空', 'success');
     } catch (e) {

@@ -107,9 +107,11 @@
 
             <!-- 自定义API管理区域 -->
             <div class="p-3 bg-[#151515] rounded-lg shadow-inner">
-                <div class="flex justify-between items-center mb-2">
-                    <label class="block text-sm font-medium text-gray-400 border-b border-[#333] w-full pb-1">自定义API</label>
-                    <button onclick="showAddCustomApiForm()" class="bg-[#333] hover:bg-[#444] text-white w-6 h-6 rounded-full text-center leading-none text-lg ml-1">+</button>
+                <div class="flex justify-between items-center mb-2 gap-1">
+                    <label class="block text-sm font-medium text-gray-400 border-b border-[#333] flex-1 pb-1">自定义API</label>
+                    <button onclick="showImportSourcesModal()" class="px-2 py-0.5 bg-cyan-600/80 hover:bg-cyan-500 text-white text-[11px] rounded transition-colors flex-shrink-0" title="批量导入常规影视 JSON 源清单">导入JSON源</button>
+                    <button onclick="clearAllCustomApis()" class="px-2 py-0.5 bg-[#333] hover:bg-red-600/80 text-gray-300 hover:text-white text-[11px] rounded transition-colors flex-shrink-0" title="清空所有自定义API">清空</button>
+                    <button onclick="showAddCustomApiForm()" class="bg-[#333] hover:bg-[#444] text-white w-6 h-6 rounded-full text-center leading-none text-lg flex-shrink-0">+</button>
                 </div>
                 <div id="customApisList" class="max-h-32 overflow-y-auto mb-2">
                     <!-- 自定义API将显示在这里 -->
@@ -183,6 +185,22 @@
                 <p class="text-[11px] text-gray-500 leading-relaxed">
                     智能搜索联想默认使用豆瓣（零配置可用）；如需 TMDB 多语种/英文联想，可在 Cloudflare Pages 环境变量添加 <code class="text-cyan-300">TMDB_API_KEY</code> 或 <code class="text-cyan-300">TMDB_TOKEN</code>。
                 </p>
+            </div>
+
+            <!-- 多端云同步区域 (Cloudflare D1) -->
+            <div class="p-3 bg-[#151515] rounded-lg shadow-inner">
+                <label class="block text-sm font-medium text-gray-400 mb-2 border-b border-[#333] pb-1">多端云同步 (Cloudflare D1)</label>
+                <div class="mb-2">
+                    <span id="cloudSyncStatus" class="text-xs text-gray-400">⚪ 本地模式（绑定 D1 变量 LIBRETV_DB 开启多端同步）</span>
+                </div>
+                <div class="flex items-center gap-2">
+                    <input type="text" id="syncProfileInput" placeholder="同步档案名 (默认 default)"
+                           class="flex-1 bg-[#222] border border-[#333] text-white px-2.5 py-1.5 rounded text-xs focus:outline-none focus:border-cyan-400 min-w-0">
+                    <button onclick="window.CloudSync && window.CloudSync.manualSync()"
+                            class="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded text-xs font-medium flex-shrink-0 transition-colors">
+                        立即同步
+                    </button>
+                </div>
             </div>
 
             <!-- 一般功能区域 -->
@@ -459,6 +477,7 @@
     <script src="js/douban.js"></script>
     <script src="js/password.js"></script>
     <script src="js/search.js"></script>
+    <script src="js/cloud-sync.js"></script>
     <script src="js/app.js"></script>
 
     <!-- PWA 注册 -->

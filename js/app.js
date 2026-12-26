@@ -293,6 +293,7 @@ function renderCustomAPIsList() {
                 </div>
             </div>
             <div class="flex items-center">
+                <span id="api_speed_custom_${index}" class="mr-1 text-[10px] text-gray-500 flex-shrink-0"></span>
                 <button class="text-blue-500 hover:text-blue-700 text-xs px-1" onclick="editCustomApi(${index})">✎</button>
                 <button class="text-red-500 hover:text-red-700 text-xs px-1" onclick="removeCustomApi(${index})">✕</button>
             </div>
@@ -440,10 +441,14 @@ async function benchmarkAndSelectFastAPIs() {
     const statusEl = document.getElementById('siteStatus');
     const originalBtnText = btn ? btn.textContent : '一键测速筛选';
 
-    const candidates = Object.keys(API_SITES).filter(apiKey => {
+    const builtinCandidates = Object.keys(API_SITES).filter(apiKey => {
         const api = API_SITES[apiKey];
         return api && !api.adult && api.api && !api.api.includes('example.com');
     });
+    const customCandidates = (Array.isArray(customAPIs) ? customAPIs : [])
+        .map((c, i) => (c && !c.isAdult && c.url ? `custom_${i}` : null))
+        .filter(Boolean);
+    const candidates = [...builtinCandidates, ...customCandidates];
 
     if (btn) {
         btn.disabled = true;
@@ -522,9 +527,19 @@ async function benchmarkAndSelectFastAPIs() {
             checkboxes.forEach(cb => {
                 cb.checked = fastAPIs.includes(cb.dataset.api);
             });
+            const customCheckboxes = document.querySelectorAll('#customApisList input[type="checkbox"]');
+            customCheckboxes.forEach(cb => {
+                cb.checked = fastAPIs.includes('custom_' + cb.dataset.customIndex);
+            });
             updateSelectedAPIs();
             checkAdultAPIsSelected();
-            const names = fastAPIs.map(k => API_SITES[k]?.name || k).join('、');
+            const names = fastAPIs.map(k => {
+                if (k.startsWith('custom_')) {
+                    const idx = parseInt(k.replace('custom_', ''), 10);
+                    return customAPIs[idx]?.name || k;
+                }
+                return API_SITES[k]?.name || k;
+            }).join('、');
             if (statusEl) statusEl.textContent = `已选 ${fastAPIs.length} 个最快源`;
             showToast(`已自动勾选最快源：${names}`, 'success');
         } else {
@@ -2103,5 +2118,268 @@ function saveStringAsFile(content, fileName) {
     document.body.removeChild(a);
     window.URL.revokeObjectURL(url);
 }
+
+// ============================================================
+// 通用常规影视 JSON 源清单导入（仅标准 MacCMS HTTP(S) 接口，自动过滤脚本/成人源）
+// ============================================================
+const MAX_CUSTOM_APIS = 30;
+const ADULT_SOURCE_KEYWORDS = [
+    '成人', '伦理', '福利', '色情', '18+', 'av', '麻豆', '里番', '无码', '有码',
+    '探花', '萝莉', '丝袜', '抖阴', '黄瓜', '香蕉', '性爱',
+    'pornhub', 'xhamster', 'hanime', 'missav', 'tangxin', '糖心'
+];
+
+function normalizeSourceApiUrl(urlStr) {
+    if (!urlStr || typeof urlStr !== 'string') return '';
+    return urlStr.trim().replace(/\/+$/, '');
+}
+
+function isBlockedAdultOrScriptSource(key, name, url, entry) {
+    if (entry && (entry.adult === true || entry.isAdult === true || entry.mature === true)) {
+        return true;
+    }
+    const lowerUrl = url.toLowerCase();
+    const pathNoQuery = lowerUrl.split('?')[0];
+    if (pathNoQuery.endsWith('.js') || pathNoQuery.endsWith('.py') || pathNoQuery.endsWith('.jar')) {
+        return true;
+    }
+    if (lowerUrl.includes('csp_')) {
+        return true;
+    }
+    const combined = `${key || ''} ${name || ''}`.toLowerCase();
+    return ADULT_SOURCE_KEYWORDS.some(kw => {
+        if (kw === 'av') {
+            return /(?:^|[^a-z])av(?:$|[^a-z])/i.test(combined);
+        }
+        return combined.includes(kw);
+    });
+}
+
+function parseRegularSourcesJson(rawData, existingUrlsSet = new Set()) {
+    let data = rawData;
+    if (typeof rawData === 'string') {
+        data = JSON.parse(rawData);
+    }
+    if (!data || typeof data !== 'object') {
+        throw new Error('JSON 内容格式无效');
+    }
+
+    const candidates = [];
+    if (Array.isArray(data)) {
+        data.forEach((entry, idx) => candidates.push({ key: entry?.key || `item_${idx}`, entry }));
+    } else if (data.api_site && typeof data.api_site === 'object' && !Array.isArray(data.api_site)) {
+        Object.entries(data.api_site).forEach(([key, entry]) => candidates.push({ key, entry }));
+    } else if (Array.isArray(data.sites)) {
+        data.sites.forEach((entry, idx) => candidates.push({ key: entry?.key || `site_${idx}`, entry }));
+    } else {
+        Object.entries(data).forEach(([key, entry]) => candidates.push({ key, entry }));
+    }
+
+    const seen = new Set();
+    if (existingUrlsSet && typeof existingUrlsSet[Symbol.iterator] === 'function') {
+        for (const u of existingUrlsSet) {
+            const norm = normalizeSourceApiUrl(u).toLowerCase();
+            if (norm) seen.add(norm);
+        }
+    }
+
+    const sources = [];
+    let skippedCount = 0;
+
+    for (const { key, entry } of candidates) {
+        if (!entry || typeof entry !== 'object') {
+            skippedCount++;
+            continue;
+        }
+        const rawUrl = normalizeSourceApiUrl(entry.api || entry.url || '');
+        const name = String(entry.name || key || '').trim();
+        const detail = entry.detail ? normalizeSourceApiUrl(entry.detail) : '';
+
+        if (!rawUrl || !/^https?:\/\//i.test(rawUrl) || !name) {
+            skippedCount++;
+            continue;
+        }
+        if (isBlockedAdultOrScriptSource(key, name, rawUrl, entry)) {
+            skippedCount++;
+            continue;
+        }
+        const normKey = rawUrl.toLowerCase();
+        if (seen.has(normKey)) {
+            skippedCount++;
+            continue;
+        }
+        seen.add(normKey);
+        sources.push({ name, url: rawUrl, detail });
+    }
+
+    return { sources, skippedCount };
+}
+
+window.SourceImporter = {
+    parseRegularSourcesJson,
+    normalizeSourceApiUrl
+};
+
+function clearAllCustomApis() {
+    if (!Array.isArray(customAPIs) || customAPIs.length === 0) {
+        showToast('当前没有自定义API', 'info');
+        return;
+    }
+    customAPIs = [];
+    localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
+    selectedAPIs = selectedAPIs.filter(id => !id.startsWith('custom_'));
+    if (selectedAPIs.length === 0) {
+        selectedAPIs = [...DEFAULT_SELECTED_APIS];
+    }
+    localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
+    initAPICheckboxes();
+    renderCustomAPIsList();
+    updateSelectedApiCount();
+    showToast('已清空所有自定义API', 'success');
+}
+window.clearAllCustomApis = clearAllCustomApis;
+
+function showImportSourcesModal() {
+    const existing = document.getElementById('importSourcesModal');
+    if (existing) existing.remove();
+
+    let parsedCandidates = [];
+
+    const modal = document.createElement('div');
+    modal.id = 'importSourcesModal';
+    modal.className = 'fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-[70] p-4';
+    modal.innerHTML = `
+        <div class="bg-[#0f172a] border border-white/15 rounded-2xl p-6 w-full max-w-xl max-h-[90vh] flex flex-col shadow-2xl">
+            <div class="flex items-center justify-between mb-4 flex-none">
+                <h3 class="text-lg font-bold text-white">批量导入常规影视 JSON 源</h3>
+                <button id="closeImportSourcesBtn" class="text-gray-400 hover:text-white text-2xl leading-none">&times;</button>
+            </div>
+            <p class="text-xs text-gray-400 mb-3 flex-none">
+                支持标准 MacCMS JSON 接口清单（自动识别 <code class="text-cyan-300">api_site</code> / <code class="text-cyan-300">sites</code> / 数组 / 对象映射）。会自动跳过不兼容的 JS/JAR 爬虫与成人源，仅保存在你的浏览器本地。
+            </p>
+            <div class="flex gap-2 mb-3 flex-none">
+                <input id="importSourceUrlInput" type="text" placeholder="输入远程 JSON 订阅 URL (https://...)"
+                       class="flex-1 bg-black/40 border border-white/15 text-white px-3 py-2 rounded-lg text-xs focus:outline-none focus:border-cyan-400 min-w-0">
+                <button id="fetchImportSourceUrlBtn" class="px-3 py-2 bg-white/10 hover:bg-white/20 text-white text-xs rounded-lg flex-shrink-0">拉取</button>
+            </div>
+            <textarea id="importSourceTextArea" rows="5" placeholder="或在此直接粘贴 JSON 文本..."
+                      class="w-full bg-black/40 border border-white/15 text-white px-3 py-2 rounded-lg text-xs font-mono focus:outline-none focus:border-cyan-400 mb-3 flex-none"></textarea>
+            <div class="flex items-center justify-between gap-2 mb-3 flex-none">
+                <button id="parseImportSourcesBtn" class="px-4 py-2 bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold rounded-lg transition-colors">解析源清单</button>
+                <span id="importSourcesSummary" class="text-xs text-gray-400"></span>
+            </div>
+            <div id="importSourcesPreview" class="flex-1 min-h-0 overflow-y-auto space-y-1.5 mb-4 hidden"></div>
+            <div class="flex justify-end gap-2 flex-none">
+                <button id="cancelImportSourcesBtn" class="px-4 py-2 bg-white/10 hover:bg-white/20 text-gray-200 text-xs rounded-lg">取消</button>
+                <button id="confirmImportSourcesBtn" class="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg hidden">确认导入选中源</button>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(modal);
+
+    const close = () => modal.remove();
+    modal.querySelector('#closeImportSourcesBtn').onclick = close;
+    modal.querySelector('#cancelImportSourcesBtn').onclick = close;
+    modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+
+    const summaryEl = modal.querySelector('#importSourcesSummary');
+    const previewEl = modal.querySelector('#importSourcesPreview');
+    const confirmBtn = modal.querySelector('#confirmImportSourcesBtn');
+    const textArea = modal.querySelector('#importSourceTextArea');
+    const urlInput = modal.querySelector('#importSourceUrlInput');
+
+    const getExistingUrls = () => {
+        const urls = new Set();
+        Object.values(API_SITES || {}).forEach(s => s?.api && urls.add(s.api));
+        (customAPIs || []).forEach(c => c?.url && urls.add(c.url));
+        return urls;
+    };
+
+    const runParse = (raw) => {
+        try {
+            const { sources, skippedCount } = parseRegularSourcesJson(raw, getExistingUrls());
+            parsedCandidates = sources;
+            if (sources.length === 0) {
+                summaryEl.textContent = `未找到新的常规可用源（已跳过/去重 ${skippedCount} 条）`;
+                previewEl.classList.add('hidden');
+                previewEl.innerHTML = '';
+                confirmBtn.classList.add('hidden');
+                return;
+            }
+            summaryEl.textContent = `识别到 ${sources.length} 个常规源（已跳过/去重 ${skippedCount} 条）`;
+            previewEl.innerHTML = sources.map((s, idx) => `
+                <label class="flex items-center gap-2 p-2 rounded-lg bg-white/5 hover:bg-white/10 cursor-pointer text-xs">
+                    <input type="checkbox" class="import-source-cb form-checkbox flex-shrink-0" data-idx="${idx}" checked>
+                    <div class="min-w-0 flex-1">
+                        <div class="text-white font-medium truncate">${escapeHtmlStr(s.name)}</div>
+                        <div class="text-gray-400 text-[10px] truncate">${escapeHtmlStr(s.url)}</div>
+                    </div>
+                </label>
+            `).join('');
+            previewEl.classList.remove('hidden');
+            confirmBtn.classList.remove('hidden');
+        } catch (err) {
+            summaryEl.textContent = `解析失败：${err.message || err}`;
+            previewEl.classList.add('hidden');
+            confirmBtn.classList.add('hidden');
+        }
+    };
+
+    modal.querySelector('#fetchImportSourceUrlBtn').onclick = async () => {
+        const target = urlInput.value.trim();
+        if (!/^https?:\/\//i.test(target)) {
+            showToast('请输入有效的 http:// 或 https:// JSON 地址', 'warning');
+            return;
+        }
+        summaryEl.textContent = '正在拉取订阅...';
+        try {
+            const rawProxy = PROXY_URL + encodeURIComponent(target);
+            const signedProxy = window.ProxyAuth?.addAuthToProxyUrl
+                ? await window.ProxyAuth.addAuthToProxyUrl(rawProxy)
+                : rawProxy;
+            const resp = await fetch(signedProxy);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            const text = await resp.text();
+            textArea.value = text;
+            runParse(text);
+        } catch (err) {
+            summaryEl.textContent = `拉取失败：${err.message || err}`;
+        }
+    };
+
+    modal.querySelector('#parseImportSourcesBtn').onclick = () => {
+        const raw = textArea.value.trim();
+        if (!raw) {
+            showToast('请先输入订阅 URL 并拉取，或粘贴 JSON 文本', 'warning');
+            return;
+        }
+        runParse(raw);
+    };
+
+    confirmBtn.onclick = () => {
+        const checked = Array.from(previewEl.querySelectorAll('.import-source-cb:checked'))
+            .map(cb => parsedCandidates[parseInt(cb.dataset.idx, 10)])
+            .filter(Boolean);
+        if (checked.length === 0) {
+            showToast('请至少勾选一个源', 'warning');
+            return;
+        }
+        const remaining = Math.max(0, MAX_CUSTOM_APIS - customAPIs.length);
+        const toAdd = checked.slice(0, remaining);
+        if (toAdd.length === 0) {
+            showToast(`自定义源已达上限 (${MAX_CUSTOM_APIS} 个)，请先清空或删除部分源`, 'warning');
+            return;
+        }
+        toAdd.forEach(s => {
+            customAPIs.push({ name: s.name, url: s.url, detail: s.detail || '', isAdult: false });
+        });
+        localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
+        renderCustomAPIsList();
+        updateSelectedApiCount();
+        close();
+        showToast(`已导入 ${toAdd.length} 个常规影视源，建议点击“一键测速筛选”选出最快源`, 'success');
+    };
+}
+window.showImportSourcesModal = showImportSourcesModal;
 
 // 移除Node.js的require语句，因为这是在浏览器环境中运行的

@@ -161,13 +161,13 @@ export async function onRequest(context) {
         });
     }
 
-    // 解析自定义源（可选，最多 5 个）
+    // 解析自定义源（可选，最多 15 个）
     const customParam = url.searchParams.get('custom');
     if (customParam) {
         try {
             const customArr = JSON.parse(customParam);
             if (Array.isArray(customArr)) {
-                for (const c of customArr.slice(0, 5)) {
+                for (const c of customArr.slice(0, 15)) {
                     if (!c || !c.url || !/^https?:\/\//i.test(c.url)) continue;
                     const code = String(c.id || `custom_${resolvedSources.length}`);
                     if (addedCodes.has(code)) continue;

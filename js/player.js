@@ -141,6 +141,9 @@ function saveSkipSettings() {
             intro: skipIntroSeconds,
             outro: skipOutroSeconds
         }));
+        if (window.CloudSync && typeof window.CloudSync.schedulePush === 'function') {
+            window.CloudSync.schedulePush();
+        }
     } catch {}
 }
 
@@ -1422,6 +1425,9 @@ function saveToHistory() {
         if (history.length > 50) history.splice(50);
 
         localStorage.setItem('viewingHistory', JSON.stringify(history));
+        if (window.CloudSync && typeof window.CloudSync.schedulePush === 'function') {
+            window.CloudSync.schedulePush();
+        }
     } catch (e) {
     }
 }
@@ -1516,6 +1522,9 @@ function saveCurrentProgress() {
                         history[idx].duration = duration;
                         history[idx].timestamp = Date.now();
                         localStorage.setItem('viewingHistory', JSON.stringify(history));
+                        if (window.CloudSync && typeof window.CloudSync.schedulePush === 'function') {
+                            window.CloudSync.schedulePush();
+                        }
                     }
                 }
             }
