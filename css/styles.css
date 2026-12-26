@@ -37,33 +37,50 @@ LibreTV 全局样式
 }
 
 :root {
-    /* 赛博影视主题配色方案 - 柔和版 */
-    --primary-color: #00ccff;       /* 霓虹蓝主色调 */
-    --primary-light: #33d6ff;       /* 浅霓虹蓝变体 */
-    --secondary-color: #0f1622;     /* 深蓝黑背景色 */
-    --accent-color: #ff3c78;        /* 霓虹粉强调色 */
-    --text-color: #e6f2ff;          /* 柔和的蓝白色文本 */
-    --text-muted: #8599b2;          /* 淡蓝灰色次级文本 */
-    --border-color: rgba(0, 204, 255, 0.15);
-    --page-gradient-start: #0f1622; /* 深蓝黑起始色 */
-    --page-gradient-end: #192231;   /* 深靛蓝结束色 */
-    --card-gradient-start: #121b29; /* 卡片起始色 */
-    --card-gradient-end: #1c2939;   /* 卡片结束色 */
-    --card-accent: rgba(0, 204, 255, 0.12); /* 霓虹蓝卡片强调色 */
-    --card-hover-border: rgba(0, 204, 255, 0.5); /* 悬停边框颜色 */
+    /* 现代深空影院主题配色 */
+    --primary-color: #22d3ee;
+    --primary-light: #67e8f9;
+    --secondary-color: #080c14;
+    --accent-color: #60a5fa;
+    --text-color: #f1f5f9;
+    --text-muted: #94a3b8;
+    --border-color: rgba(148, 163, 184, 0.16);
+    --page-gradient-start: #080c14;
+    --page-gradient-end: #0f172a;
+    --card-gradient-start: rgba(15, 23, 42, 0.92);
+    --card-gradient-end: rgba(23, 33, 56, 0.92);
+    --card-accent: rgba(34, 211, 238, 0.10);
+    --card-hover-border: rgba(34, 211, 238, 0.5);
 }
 
 .page-bg {
-    background: linear-gradient(180deg, var(--page-gradient-start), var(--page-gradient-end));
+    background:
+        radial-gradient(ellipse 80% 50% at 50% -15%, rgba(34, 211, 238, 0.10), transparent),
+        radial-gradient(ellipse 60% 40% at 85% 20%, rgba(96, 165, 250, 0.08), transparent),
+        linear-gradient(180deg, var(--page-gradient-start), var(--page-gradient-end));
     min-height: 100vh;
-    /* 柔和赛博点状背景 */
-    background-image: 
-        linear-gradient(180deg, var(--page-gradient-start), var(--page-gradient-end)),
-        radial-gradient(circle at 25px 25px, rgba(0, 204, 255, 0.04) 2px, transparent 3px),
-        radial-gradient(circle at 75px 75px, rgba(255, 60, 120, 0.02) 1px, transparent 2px),
-        radial-gradient(circle at 50px 50px, rgba(150, 255, 250, 0.015) 1px, transparent 2px);
-    background-blend-mode: normal;
-    background-size: cover, 100px 100px, 50px 50px, 75px 75px;
+}
+
+.continue-card {
+    background: rgba(15, 23, 42, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    backdrop-filter: blur(12px);
+}
+
+.continue-card:hover {
+    background: rgba(30, 41, 59, 0.92);
+    border-color: rgba(34, 211, 238, 0.45);
+    transform: translateY(-2px);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
+}
+
+.search-shell {
+    background: rgba(13, 20, 36, 0.92);
+    backdrop-filter: blur(14px);
+}
+
+.suggest-dropdown {
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
 }
 
 button, .card-hover {

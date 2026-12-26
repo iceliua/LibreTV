@@ -18,24 +18,33 @@
     <link rel="stylesheet" href="css/index.css">
 </head>
 <body class="page-bg text-white">
-    <!-- 将历史记录按钮移到左上角，并缩小尺寸 -->
-    <div class="fixed top-4 left-4 z-10">
-        <button onclick="toggleHistory(event)" class="bg-[#222] hover:bg-[#333] border border-[#333] hover:border-white rounded-lg px-3 py-1.5 transition-colors" aria-label="观看历史">
-            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"></path>
-            </svg>
-        </button>
-    </div>
-
-    <!-- 设置按钮保留在右上角，并缩小尺寸 -->
-    <div class="fixed top-4 right-4 z-10">
-        <button onclick="toggleSettings(event)" class="bg-[#222] hover:bg-[#333] border border-[#333] hover:border-white rounded-lg px-3 py-1.5 transition-colors" aria-label="打开设置">
-            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
-            </svg>
-        </button>
-    </div>
+    <!-- 顶部毛玻璃导航栏 -->
+    <nav class="sticky top-0 z-30 w-full backdrop-blur-md bg-[#0b1120]/80 border-b border-white/10">
+        <div class="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between">
+            <a href="#" onclick="resetToHome(); return false;" class="flex items-center gap-2 group">
+                <svg class="w-6 h-6 text-cyan-400 group-hover:scale-105 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"></path>
+                </svg>
+                <span class="text-lg font-bold gradient-text tracking-tight">LibreTV</span>
+                <span class="hidden sm:inline-block text-[10px] px-1.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-400/20">v2 边缘加速</span>
+            </a>
+            <div class="flex items-center gap-2">
+                <button onclick="toggleHistory(event)" class="bg-white/5 hover:bg-white/15 border border-white/10 hover:border-cyan-400/40 rounded-xl px-3 py-1.5 transition-all flex items-center gap-1.5 text-sm text-gray-200" aria-label="观看历史">
+                    <svg class="w-4 h-4 text-cyan-300" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"></path>
+                    </svg>
+                    <span class="hidden sm:inline">历史</span>
+                </button>
+                <button onclick="toggleSettings(event)" class="bg-white/5 hover:bg-white/15 border border-white/10 hover:border-cyan-400/40 rounded-xl px-3 py-1.5 transition-all flex items-center gap-1.5 text-sm text-gray-200" aria-label="打开设置">
+                    <svg class="w-4 h-4 text-cyan-300" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z"></path>
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"></path>
+                    </svg>
+                    <span class="hidden sm:inline">设置</span>
+                </button>
+            </div>
+        </div>
+    </nav>
     
     <!-- 历史记录面板 - 标题居中 -->
     <div id="historyPanel" class="history-panel fixed left-0 top-0 h-full bg-[#111] border-r border-[#333] p-6 z-40 transform -translate-x-full transition-transform duration-300" aria-label="观看历史" aria-hidden="true">
@@ -158,7 +167,7 @@
                 </div>
                 
                 <!-- 豆瓣热门开关 -->
-                <div class="flex items-center justify-between">
+                <div class="flex items-center justify-between mb-3 pb-3 border-b border-white/10">
                     <div>
                         <label class="text-sm font-medium text-gray-400">豆瓣热门推荐</label>
                         <p class="text-xs text-gray-500 mt-1">首页显示豆瓣热门影视内容</p>
@@ -169,6 +178,11 @@
                         <div class="toggle-dot absolute w-5 h-5 bg-white rounded-full top-0.5 left-0.5 transition-transform duration-300 ease-in-out"></div>
                     </div>
                 </div>
+
+                <!-- 智能联想提示 -->
+                <p class="text-[11px] text-gray-500 leading-relaxed">
+                    智能搜索联想默认使用豆瓣（零配置可用）；如需 TMDB 多语种/英文联想，可在 Cloudflare Pages 环境变量添加 <code class="text-cyan-300">TMDB_API_KEY</code> 或 <code class="text-cyan-300">TMDB_TOKEN</code>。
+                </p>
             </div>
 
             <!-- 一般功能区域 -->
@@ -198,44 +212,61 @@
             
 
             <div id="searchArea" class="flex-1 flex flex-col items-center justify-center">
-                <div class="w-full max-w-2xl">
-                    <div class="flex items-stretch mb-3 h-14 shadow-lg rounded-lg overflow-hidden">
+                <div id="searchBoxWrapper" class="w-full max-w-2xl relative">
+                    <div class="search-shell flex items-stretch mb-3 h-14 shadow-2xl rounded-xl overflow-hidden border border-white/15 focus-within:border-cyan-400/70 transition-all">
                         <!-- 首页按钮 -->
                         <button onclick="resetToHome()" 
-                                class="w-20 sm:w-24 flex items-center justify-center bg-white text-black font-medium hover:bg-gray-200 transition-colors" 
+                                class="w-16 sm:w-20 flex items-center justify-center bg-white/10 text-gray-200 font-medium hover:bg-white/20 transition-colors text-sm" 
                                 aria-label="返回首页" title="返回首页">
                             首页
                         </button>
                         <!-- 搜索输入 -->
                         <input type="text" 
                                id="searchInput" 
-                               class="flex-1 bg-[#111] border-y border-[#333] text-white px-6 py-0 focus:outline-none transition-colors min-w-0" 
-                               placeholder="搜索你喜欢的视频..." 
+                               class="flex-1 bg-[#0d1424]/90 text-white placeholder-gray-400 px-5 py-0 focus:outline-none transition-colors min-w-0" 
+                               placeholder="搜索电影、剧集、英文名或演员..." 
                                autocomplete="off"
                                aria-label="视频搜索框"
                                oninput="toggleClearButton()">
                         <!-- 清空按钮 -->
                         <button id="clearSearchInput" 
-                                class="flex pr-2 bg-[#111] border-y border-[#333] items-center justify-center text-gray-400 hover:text-white hidden"
+                                class="flex pr-2 bg-[#0d1424]/90 items-center justify-center text-gray-400 hover:text-white hidden"
                                 onclick="clearSearchInput()"
                                 aria-label="清空搜索框"
                                 title="清空搜索框">
-                            <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
                             </svg>
                         </button>
                         <!-- 搜索按钮 -->
                         <button onclick="search()" 
-                                class="w-20 sm:w-24 flex items-center justify-center bg-white text-black font-medium hover:bg-gray-200 transition-colors" 
+                                class="w-20 sm:w-24 flex items-center justify-center bg-gradient-to-r from-cyan-500 to-blue-500 hover:from-cyan-400 hover:to-blue-400 text-white font-semibold transition-all" 
                                 aria-label="搜索按钮">
                             搜索
                         </button>
                     </div>
+
+                    <!-- 智能搜索联想下拉面板 -->
+                    <div id="searchSuggestDropdown"
+                         class="suggest-dropdown hidden absolute left-0 right-0 top-16 z-40 rounded-xl overflow-hidden border border-white/15 backdrop-blur-xl bg-[#0d1424]/95 shadow-2xl"></div>
                     
                     <!-- 添加最近搜索记录部分 -->
                     <div id="recentSearches" class="mt-4 flex flex-wrap gap-2" aria-label="最近搜索记录">
                         <!-- 这里会动态插入最近的搜索记录 -->
                     </div>
+                </div>
+            </div>
+
+            <!-- 继续观看条（存在观看历史时自动展示） -->
+            <div id="continueWatchingArea" class="w-full my-4 hidden">
+                <div class="mx-auto max-w-screen-xl px-2">
+                    <div class="flex items-center justify-between mb-3">
+                        <h2 class="text-base font-bold text-white flex items-center gap-2">
+                            <span class="w-1 h-4 rounded-full bg-cyan-400 inline-block"></span>
+                            继续观看
+                        </h2>
+                    </div>
+                    <div id="continueWatchingList" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3"></div>
                 </div>
             </div>
             

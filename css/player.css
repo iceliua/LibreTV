@@ -343,31 +343,32 @@ input:checked + .slider:before {
 
 .resource-switch-btn {
     align-items: center;
-    background: none;
-    border: none;
-    color: #a67c2d;
-    font-weight: bold;
-    font-size: 1rem;
+    background: rgba(34, 211, 238, 0.14);
+    border: 1px solid rgba(34, 211, 238, 0.35);
+    color: #67e8f9;
+    font-weight: 600;
+    font-size: 0.9rem;
     cursor: pointer;
     gap: 6px;
-    padding: 6px 12px;
-    border-radius: 0.5rem;
-    transition: background 0.2s;
+    padding: 6px 14px;
+    border-radius: 0.65rem;
+    transition: all 0.2s;
 }
 
 .resource-switch-btn:hover {
-    background: #f5e9d7;
+    background: rgba(34, 211, 238, 0.25);
+    border-color: rgba(34, 211, 238, 0.6);
 }
 
 .resource-switch-btn:active {
-    background: #f5e9d7;
+    background: rgba(34, 211, 238, 0.32);
 }
 
 .resource-switch-icon {
-    width: 20px;
-    height: 20px;
+    width: 18px;
+    height: 18px;
     margin-right: 0;
-    color: #a67c2d;
+    color: #67e8f9;
     vertical-align: middle;
     transition: transform 0.3s;
 }

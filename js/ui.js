@@ -492,8 +492,11 @@ function deleteHistoryItem(encodedUrl) {
         // 保存回localStorage
         localStorage.setItem('viewingHistory', JSON.stringify(newHistory));
 
-        // 重新加载历史记录显示
+        // 重新加载历史记录显示与继续观看条
         loadViewingHistory();
+        if (typeof renderContinueWatching === 'function') {
+            renderContinueWatching();
+        }
 
         // 显示成功提示
         showToast('已删除该记录', 'success');
@@ -534,11 +537,7 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
 
             // console.log(`[playFromHistory in ui.js] Attempting to fetch details for vod_id: ${historyItem.vod_id}, sourceName: ${historyItem.sourceName}`); // Log 4
             try {
-                // Construct the API URL for detail fetching
-                // historyItem.sourceName is used as the sourceCode here
-                // Add a cache buster timestamp
-                const timestamp = new Date().getTime();
-                const apiUrl = `/api/detail?id=${encodeURIComponent(historyItem.vod_id)}&source=${encodeURIComponent(historyItem.sourceName)}&_t=${timestamp}`;
+                const apiUrl = `/api/detail?id=${encodeURIComponent(historyItem.vod_id)}&source=${encodeURIComponent(historyItem.sourceName)}`;
 
                 // Add timeout to the fetch request
                 const controller = new AbortController();
@@ -770,6 +769,9 @@ function clearViewingHistory() {
     try {
         localStorage.removeItem('viewingHistory');
         loadViewingHistory(); // 重新加载空的历史记录
+        if (typeof renderContinueWatching === 'function') {
+            renderContinueWatching();
+        }
         showToast('观看历史已清空', 'success');
     } catch (e) {
         // console.error('清除观看历史失败:', e);
