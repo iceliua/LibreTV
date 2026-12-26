@@ -1,7 +1,7 @@
 // functions/edge/sync.js
 // Cloudflare D1 多端观看记录 / 搜索历史 / 跳过片头片尾设置同步
 
-import { validateEdgeAuth, jsonResponse, corsPreflightResponse } from '../../edge-lib/auth.js';
+import { validateEdgeAuth, jsonResponse, corsPreflightResponse, sha256Hex } from '../../edge-lib/auth.js';
 
 const MAX_BODY_BYTES = 512 * 1024; // 512KB
 const MAX_HISTORY_ITEMS = 50;
@@ -16,11 +16,16 @@ CREATE TABLE IF NOT EXISTS sync_profiles (
     updated_at INTEGER NOT NULL
 )`;
 
-function sanitizeProfile(raw) {
-    const s = String(raw || '').trim();
-    if (!s) return 'default';
-    const cleaned = s.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff]/g, '').slice(0, 32);
-    return cleaned || 'default';
+const SYNC_KEY_HEX_REGEX = /^[0-9a-f]{64}$/;
+
+function extractClientSyncKey(request, url) {
+    const headerKey = request.headers.get('X-Sync-Key');
+    const queryKey = url.searchParams.get('key');
+    const candidate = String(headerKey || queryKey || '').trim().toLowerCase();
+    if (!SYNC_KEY_HEX_REGEX.test(candidate)) {
+        return '';
+    }
+    return candidate;
 }
 
 function safeJsonParse(str, fallback) {
@@ -155,7 +160,17 @@ export async function onRequest(context) {
     }
 
     const url = new URL(request.url);
-    const profile = sanitizeProfile(url.searchParams.get('profile'));
+    const clientKey = extractClientSyncKey(request, url);
+    if (!clientKey) {
+        return jsonResponse({
+            enabled: true,
+            configured: false,
+            error: '未提供有效的个人同步口令密钥，已拒绝公共默认同步'
+        }, 400, { 'Cache-Control': 'no-store' });
+    }
+
+    const storageKey = 'v2:' + await sha256Hex(`LibreTV-D1-Key-v2::${env.SYNC_SALT || ''}::${clientKey}`);
+    const keyFingerprint = (await sha256Hex(`display::${clientKey}`)).slice(0, 6).toUpperCase();
 
     try {
         await db.prepare(CREATE_TABLE_SQL).run();
@@ -163,12 +178,13 @@ export async function onRequest(context) {
         if (request.method === 'GET') {
             const row = await db.prepare(
                 'SELECT history_json, search_history_json, settings_json, updated_at FROM sync_profiles WHERE sync_key = ?'
-            ).bind(profile).first();
+            ).bind(storageKey).first();
 
             if (!row) {
                 return jsonResponse({
                     enabled: true,
-                    profile,
+                    configured: true,
+                    keyFingerprint,
                     history: [],
                     searchHistory: [],
                     settings: { skipSettings: {} },
@@ -178,7 +194,8 @@ export async function onRequest(context) {
 
             return jsonResponse({
                 enabled: true,
-                profile,
+                configured: true,
+                keyFingerprint,
                 history: safeJsonParse(row.history_json, []),
                 searchHistory: safeJsonParse(row.search_history_json, []),
                 settings: safeJsonParse(row.settings_json, { skipSettings: {} }),
@@ -200,7 +217,7 @@ export async function onRequest(context) {
 
         const existing = await db.prepare(
             'SELECT history_json, search_history_json, settings_json, updated_at FROM sync_profiles WHERE sync_key = ?'
-        ).bind(profile).first();
+        ).bind(storageKey).first();
 
         const existingUpdatedAt = existing ? (Number(existing.updated_at) || 0) : 0;
         const existingHistory = existing ? safeJsonParse(existing.history_json, []) : [];
@@ -232,7 +249,7 @@ export async function onRequest(context) {
                settings_json = excluded.settings_json,
                updated_at = excluded.updated_at`
         ).bind(
-            profile,
+            storageKey,
             JSON.stringify(mergedHistory),
             JSON.stringify(mergedSearch),
             JSON.stringify(mergedSettings),
@@ -241,7 +258,8 @@ export async function onRequest(context) {
 
         return jsonResponse({
             enabled: true,
-            profile,
+            configured: true,
+            keyFingerprint,
             history: mergedHistory,
             searchHistory: mergedSearch,
             settings: mergedSettings,

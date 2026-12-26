@@ -1044,3 +1044,102 @@ body {
         font-size: 0.8rem;
     }
 }
+
+/* 顶部导航栏同步状态徽章（独立样式，不依赖裁剪版 Tailwind） */
+.sync-nav-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 9999px;
+    font-size: 12px;
+    line-height: 1.2;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+    border: 1px solid transparent;
+    transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+}
+
+@media (max-width: 639px) {
+    .sync-nav-badge {
+        padding: 4px 8px;
+        font-size: 11px;
+        gap: 5px;
+    }
+}
+
+.sync-nav-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 9999px;
+    flex-shrink: 0;
+}
+
+.sync-nav-badge.is-local {
+    background: rgba(148, 163, 184, 0.12);
+    border-color: rgba(148, 163, 184, 0.28);
+    color: #cbd5e1;
+}
+
+.sync-nav-badge.is-local:hover {
+    background: rgba(148, 163, 184, 0.22);
+    border-color: rgba(148, 163, 184, 0.45);
+}
+
+.sync-nav-badge.is-local .sync-nav-dot {
+    background: #94a3b8;
+}
+
+.sync-nav-badge.is-connected {
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(52, 211, 153, 0.4);
+    color: #6ee7b7;
+}
+
+.sync-nav-badge.is-connected:hover {
+    background: rgba(16, 185, 129, 0.26);
+    border-color: rgba(52, 211, 153, 0.6);
+}
+
+.sync-nav-badge.is-connected .sync-nav-dot {
+    background: #34d399;
+    box-shadow: 0 0 6px rgba(52, 211, 153, 0.8);
+}
+
+.sync-nav-badge.is-syncing {
+    background: rgba(6, 182, 212, 0.16);
+    border-color: rgba(34, 211, 238, 0.38);
+    color: #67e8f9;
+}
+
+.sync-nav-badge.is-syncing .sync-nav-dot {
+    background: #22d3ee;
+    animation: sync-dot-pulse 1.1s ease-in-out infinite;
+}
+
+.sync-nav-badge.is-error {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(251, 191, 36, 0.38);
+    color: #fcd34d;
+}
+
+.sync-nav-badge.is-error .sync-nav-dot {
+    background: #fbbf24;
+}
+
+@keyframes sync-dot-pulse {
+    0%, 100% {
+        opacity: 1;
+        transform: scale(1);
+    }
+    50% {
+        opacity: 0.4;
+        transform: scale(0.8);
+    }
+}
+
+.sync-highlight-ring {
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.65), 0 0 16px rgba(34, 211, 238, 0.25);
+}

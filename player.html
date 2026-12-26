@@ -13,7 +13,7 @@
 
     <link rel="stylesheet" href="css/tailwind.min.css?v=20261226v3">
     <script src="js/version-check.js?v=20261226v3" defer></script>
-    <link rel="stylesheet" href="css/styles.css?v=20261226v3">
+    <link rel="stylesheet" href="css/styles.css?v=20261226v4">
     <link rel="stylesheet" href="css/player.css?v=20261226v3">
     
     <meta http-equiv="Cache-Control" content="no-store, must-revalidate">
@@ -31,6 +31,11 @@
             </button>
         </div>
         <h2 id="videoTitle" class="text-xl font-semibold flex-1 text-center overflow-x-auto whitespace-nowrap truncate custom-title-scroll"></h2>
+        <button id="navSyncBadge" type="button" onclick="window.CloudSync && window.CloudSync.openSyncSettings(event)"
+                class="sync-nav-badge is-local" title="当前为本地独立保存，记录仅存本机；点击设置个人同步口令" aria-label="同步状态">
+            <span id="navSyncDot" class="sync-nav-dot"></span>
+            <span id="navSyncText">本地独立</span>
+        </button>
         <a href="live.html" class="hidden sm:flex px-3 py-2 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors items-center text-sm whitespace-nowrap">📺 直播</a>
         <a href="#" id="goBack" onclick="goBack(event)" class="px-4 py-2 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors flex items-center min-w-0 home-btn">
             <svg class="w-5 h-5 mr-1" viewBox="0 0 24 24" fill="#ffffff" xmlns="http://www.w3.org/2000/svg">
@@ -262,7 +267,7 @@
     <script src="js/ui.js?v=20261226v3"></script>
     <script src="js/api.js?v=20261226v3"></script>
     <script src="js/search.js?v=20261226v3"></script>
-    <script src="js/cloud-sync.js?v=20261226v3"></script>
+    <script src="js/cloud-sync.js?v=20261226v4"></script>
     <script src="js/favorites.js?v=20261226v3"></script>
     <script src="js/player.js?v=20261226v3"></script>
 

@@ -63,9 +63,10 @@ export async function onRequest(context) {
     }
 
     function createM3u8Response(content) {
+        const isLivePlaylist = typeof content === 'string' && !content.includes('#EXT-X-ENDLIST');
         return createResponse(content, 200, {
             'Content-Type': 'application/vnd.apple.mpegurl',
-            'Cache-Control': `public, max-age=${CACHE_TTL}`
+            'Cache-Control': isLivePlaylist ? 'no-store' : `public, max-age=${CACHE_TTL}`
         });
     }
 
@@ -442,7 +443,8 @@ export async function onRequest(context) {
             return binaryResp;
         }
 
-        if (kvNamespace) {
+        const isLiveM3u8 = isM3u8Content(upstream.content, upstream.contentType) && !upstream.content.includes('#EXT-X-ENDLIST');
+        if (kvNamespace && !isLiveM3u8) {
             try {
                 const headersToCache = {};
                 upstream.responseHeaders.forEach((value, key) => {

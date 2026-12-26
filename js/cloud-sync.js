@@ -1,47 +1,135 @@
 // js/cloud-sync.js
-// Cloudflare D1 多端观看记录 / 搜索历史 / 跳过片头片尾同步客户端
+// Cloudflare D1 个人专属口令多端同步客户端（默认纯本地独立保存，绝不自动同步公共 default）
 
 (function () {
-    const PROFILE_KEY = 'syncProfileName';
+    const SYNC_KEY_HASH_STORAGE = 'cloudSyncKeyHash';
+    const SYNC_FINGERPRINT_STORAGE = 'cloudSyncKeyFingerprint';
+    const LEGACY_PROFILE_KEY = 'syncProfileName';
     const CLEARED_AT_KEY = 'historyClearedAt';
     const PUSH_DEBOUNCE_MS = 2500;
     const SEARCH_KEY = (typeof SEARCH_HISTORY_KEY !== 'undefined') ? SEARCH_HISTORY_KEY : 'videoSearchHistory';
+    const SYNC_KEY_HEX_REGEX = /^[0-9a-f]{64}$/;
+
+    const WEAK_PASSPHRASES = new Set([
+        'default', '123456', '12345678', '000000', '111111', '666666', '888888',
+        'password', 'admin', 'admin123', 'guest', 'test', 'public', 'libretv',
+        'qwerty', 'abc123'
+    ]);
 
     let pushTimer = null;
     let isSyncAvailable = null;
     let isSyncing = false;
     let pendingKeepalive = false;
 
-    function getProfile() {
-        const raw = localStorage.getItem(PROFILE_KEY) || 'default';
-        const cleaned = raw.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff]/g, '').slice(0, 32);
-        return cleaned || 'default';
-    }
-
-    function setProfile(name) {
-        const cleaned = String(name || '').trim().replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff]/g, '').slice(0, 32) || 'default';
-        localStorage.setItem(PROFILE_KEY, cleaned);
-        const input = document.getElementById('syncProfileInput');
-        if (input && input.value !== cleaned) input.value = cleaned;
-        return cleaned;
-    }
-
-    function updateStatusBadge(state, message) {
-        const el = document.getElementById('cloudSyncStatus');
-        if (!el) return;
-        if (state === 'connected') {
-            el.textContent = message || '🟢 D1 云同步已连接';
-            el.className = 'text-xs text-emerald-400';
-        } else if (state === 'syncing') {
-            el.textContent = message || '🔄 正在同步...';
-            el.className = 'text-xs text-cyan-300';
-        } else if (state === 'local') {
-            el.textContent = message || '⚪ 本地模式（绑定 D1 变量 LIBRETV_DB 开启多端同步）';
-            el.className = 'text-xs text-gray-400';
-        } else {
-            el.textContent = message || '⚠ 云同步暂不可用';
-            el.className = 'text-xs text-amber-400';
+    async function sha256Hex(message) {
+        const str = String(message);
+        if (window.crypto && window.crypto.subtle && typeof window.crypto.subtle.digest === 'function') {
+            const msgBuffer = new TextEncoder().encode(str);
+            const hashBuffer = await window.crypto.subtle.digest('SHA-256', msgBuffer);
+            const hashArray = Array.from(new Uint8Array(hashBuffer));
+            return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
         }
+        if (typeof window._jsSha256 === 'function') {
+            return String(window._jsSha256(str)).toLowerCase();
+        }
+        throw new Error('当前环境不支持 SHA-256 哈希计算');
+    }
+
+    async function deriveSyncKey(passphrase) {
+        return sha256Hex('LibreTV-SyncKey-v2::' + String(passphrase || '').trim());
+    }
+
+    async function deriveFingerprint(clientKey) {
+        return (await sha256Hex('display::' + String(clientKey || '').trim().toLowerCase())).slice(0, 6).toUpperCase();
+    }
+
+    function validatePassphrase(raw) {
+        const trimmed = String(raw || '').trim();
+        if (!trimmed || trimmed.length < 6) {
+            return { ok: false, error: '同步口令至少需要 6 位字符（如 昵称+密码）' };
+        }
+        if (trimmed.length > 128) {
+            return { ok: false, error: '同步口令长度不能超过 128 位字符' };
+        }
+        const lower = trimmed.toLowerCase();
+        if (WEAK_PASSPHRASES.has(lower) || /^(.)\1+$/.test(lower)) {
+            return { ok: false, error: '请勿使用 default / 123456 等公共弱口令，请设置个人专属口令' };
+        }
+        return { ok: true, value: trimmed };
+    }
+
+    function getSyncKey() {
+        try {
+            const val = String(localStorage.getItem(SYNC_KEY_HASH_STORAGE) || '').trim().toLowerCase();
+            return SYNC_KEY_HEX_REGEX.test(val) ? val : '';
+        } catch {
+            return '';
+        }
+    }
+
+    function isConfigured() {
+        return Boolean(getSyncKey());
+    }
+
+    function getSyncFingerprint() {
+        try {
+            return String(localStorage.getItem(SYNC_FINGERPRINT_STORAGE) || '').trim().toUpperCase();
+        } catch {
+            return '';
+        }
+    }
+
+    function updateStatusUI(state, message) {
+        const configured = isConfigured();
+        const fp = getSyncFingerprint() || '------';
+
+        // 1. 顶部导航栏状态徽章（index.html / player.html 通用）
+        const navBadge = document.getElementById('navSyncBadge');
+        const navText = document.getElementById('navSyncText');
+        if (navBadge && navText) {
+            if (state === 'connected') {
+                navBadge.className = 'sync-nav-badge is-connected';
+                navText.textContent = '已连个人云同步';
+                navBadge.title = `已连个人云同步（标识 #${fp}），跨设备输入相同口令即可同步`;
+            } else if (state === 'syncing') {
+                navBadge.className = 'sync-nav-badge is-syncing';
+                navText.textContent = '同步中...';
+                navBadge.title = '正在同步个人云端记录...';
+            } else if (state === 'error') {
+                navBadge.className = 'sync-nav-badge is-error';
+                navText.textContent = '云同步离线';
+                navBadge.title = '个人云同步暂不可用，记录已暂存本机';
+            } else {
+                navBadge.className = 'sync-nav-badge is-local';
+                navText.textContent = '本地独立';
+                navBadge.title = '当前为本地独立保存，记录仅存本机；点击设置个人同步口令';
+            }
+        }
+
+        // 2. 设置面板状态文字与连接/断开表单切换（index.html）
+        const statusEl = document.getElementById('cloudSyncStatus');
+        if (statusEl) {
+            if (state === 'connected') {
+                statusEl.textContent = message || `🟢 已连个人云同步（标识 #${fp}）`;
+                statusEl.className = 'text-xs text-emerald-400';
+            } else if (state === 'syncing') {
+                statusEl.textContent = message || '🔄 正在同步...';
+                statusEl.className = 'text-xs text-cyan-300';
+            } else if (state === 'error') {
+                statusEl.textContent = message || '⚠ 云同步暂不可用（记录已保存在本机）';
+                statusEl.className = 'text-xs text-amber-400';
+            } else {
+                statusEl.textContent = message || '⚪ 本地独立保存（未设置同步口令，绝不与他人混用）';
+                statusEl.className = 'text-xs text-gray-400';
+            }
+        }
+
+        const disconnectedBox = document.getElementById('syncDisconnectedBox');
+        const connectedBox = document.getElementById('syncConnectedBox');
+        const fpEl = document.getElementById('syncKeyFingerprint');
+        if (disconnectedBox) disconnectedBox.classList.toggle('hidden', configured);
+        if (connectedBox) connectedBox.classList.toggle('hidden', !configured);
+        if (fpEl) fpEl.textContent = `#${fp}`;
     }
 
     function isAuthedReady() {
@@ -203,49 +291,73 @@
     }
 
     async function getSignedSyncUrl() {
-        const profile = getProfile();
-        const raw = `/edge/sync?profile=${encodeURIComponent(profile)}`;
+        const raw = '/edge/sync';
         return window.ProxyAuth?.addAuthToProxyUrl
             ? await window.ProxyAuth.addAuthToProxyUrl(raw)
             : raw;
     }
 
     async function pullAndMerge(manual = false) {
+        if (!isConfigured()) {
+            updateStatusUI('local');
+            return false;
+        }
         if (!isAuthedReady() || isSyncing) return false;
+        const clientKey = getSyncKey();
+        if (!clientKey) {
+            updateStatusUI('local');
+            return false;
+        }
+
         isSyncing = true;
-        if (manual) updateStatusBadge('syncing');
+        if (manual) updateStatusUI('syncing');
 
         try {
             const url = await getSignedSyncUrl();
-            const resp = await fetch(url, { cache: 'no-store' });
+            const resp = await fetch(url, {
+                cache: 'no-store',
+                headers: {
+                    'X-Sync-Key': clientKey
+                }
+            });
             if (!resp.ok) {
                 isSyncAvailable = false;
-                updateStatusBadge('local');
+                updateStatusUI('error');
+                if (manual && typeof showToast === 'function') {
+                    showToast('个人云同步暂不可用，记录已暂存本机', 'warning');
+                }
                 return false;
             }
             const data = await resp.json();
             if (!data || !data.enabled) {
                 isSyncAvailable = false;
-                updateStatusBadge('local');
+                updateStatusUI('error', data?.reason || '⚠ D1 未绑定，记录仅保存在本机');
                 if (manual && typeof showToast === 'function') {
-                    showToast(data?.reason || 'D1 未绑定，当前为本地模式', 'info');
+                    showToast(data?.reason || 'D1 未绑定，当前仍为本地独立保存', 'info');
                 }
                 return false;
             }
 
+            if (data.keyFingerprint) {
+                localStorage.setItem(SYNC_FINGERPRINT_STORAGE, String(data.keyFingerprint).toUpperCase());
+            }
+
             isSyncAvailable = true;
             const localHasExtra = mergeAndSaveLocal(data);
-            updateStatusBadge('connected', `🟢 D1 已同步（档案: ${data.profile}）`);
+            updateStatusUI('connected');
 
             if (localHasExtra) {
                 schedulePush();
             } else if (manual && typeof showToast === 'function') {
-                showToast('多端观看记录已同步', 'success');
+                showToast('个人云端记录已同步', 'success');
             }
             return true;
         } catch {
             isSyncAvailable = false;
-            updateStatusBadge('local');
+            updateStatusUI('error');
+            if (manual && typeof showToast === 'function') {
+                showToast('网络异常，个人云同步暂不可用', 'warning');
+            }
             return false;
         } finally {
             isSyncing = false;
@@ -253,36 +365,49 @@
     }
 
     async function pushNow(options = {}) {
-        if (!isAuthedReady() || isSyncAvailable === false) return false;
+        if (!isConfigured() || !isAuthedReady() || isSyncAvailable === false) return false;
+        const clientKey = getSyncKey();
+        if (!clientKey) return false;
+
         const payload = collectLocalPayload();
         try {
             const url = await getSignedSyncUrl();
             const resp = await fetch(url, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Sync-Key': clientKey
+                },
                 body: JSON.stringify(payload),
                 keepalive: Boolean(options.keepalive)
             });
-            if (!resp.ok) return false;
+            if (!resp.ok) {
+                updateStatusUI('error');
+                return false;
+            }
             const data = await resp.json();
             if (!data || !data.enabled) {
                 isSyncAvailable = false;
-                updateStatusBadge('local');
+                updateStatusUI('error', data?.reason || '⚠ D1 未绑定，记录仅保存在本机');
                 return false;
             }
+            if (data.keyFingerprint) {
+                localStorage.setItem(SYNC_FINGERPRINT_STORAGE, String(data.keyFingerprint).toUpperCase());
+            }
             isSyncAvailable = true;
-            updateStatusBadge('connected', `🟢 D1 已同步（档案: ${data.profile}）`);
+            updateStatusUI('connected');
             if (options.manual && typeof showToast === 'function') {
-                showToast('已同步到 Cloudflare D1', 'success');
+                showToast('已同步到个人云端', 'success');
             }
             return true;
         } catch {
+            updateStatusUI('error');
             return false;
         }
     }
 
     function schedulePush() {
-        if (isSyncAvailable === false) return;
+        if (!isConfigured() || isSyncAvailable === false) return;
         pendingKeepalive = true;
         if (pushTimer) clearTimeout(pushTimer);
         pushTimer = setTimeout(() => {
@@ -293,40 +418,234 @@
     }
 
     function markHistoryCleared() {
+        if (!isConfigured()) return;
         localStorage.setItem(CLEARED_AT_KEY, String(Date.now()));
         schedulePush();
     }
 
-    async function manualSync() {
-        const input = document.getElementById('syncProfileInput');
-        if (input && input.value.trim()) {
-            setProfile(input.value.trim());
+    async function connectWithPassphrase() {
+        const input = document.getElementById('syncPassphraseInput');
+        const raw = input ? input.value : '';
+        const validation = validatePassphrase(raw);
+        if (!validation.ok) {
+            if (typeof showToast === 'function') showToast(validation.error, 'warning');
+            if (input) input.focus();
+            return false;
         }
-        isSyncAvailable = null; // 允许重新探测 D1 绑定状态
+        if (!isAuthedReady()) {
+            if (typeof showToast === 'function') showToast('请先完成站点访问密码验证', 'warning');
+            return false;
+        }
+
+        let clientKey = '';
+        let fingerprint = '';
+        try {
+            clientKey = await deriveSyncKey(validation.value);
+            fingerprint = await deriveFingerprint(clientKey);
+        } catch (err) {
+            if (typeof showToast === 'function') showToast(err.message || '口令哈希计算失败', 'error');
+            return false;
+        }
+
+        updateStatusUI('syncing');
+
+        try {
+            const url = await getSignedSyncUrl();
+            const resp = await fetch(url, {
+                cache: 'no-store',
+                headers: {
+                    'X-Sync-Key': clientKey
+                }
+            });
+            if (!resp.ok) {
+                let errMsg = '云同步暂不可用，当前仍为本地独立保存';
+                try {
+                    const errBody = await resp.json();
+                    if (errBody && errBody.error) errMsg = errBody.error;
+                } catch {}
+                updateStatusUI('local');
+                if (typeof showToast === 'function') showToast(errMsg, 'warning');
+                return false;
+            }
+            const data = await resp.json();
+            if (!data || !data.enabled) {
+                updateStatusUI('local', data?.reason || '⚪ D1 未绑定，当前仍为本地独立保存');
+                if (typeof showToast === 'function') {
+                    showToast(data?.reason || '云同步暂不可用，当前仍为本地独立保存', 'info');
+                }
+                return false;
+            }
+
+            const finalFp = String(data.keyFingerprint || fingerprint).toUpperCase();
+            localStorage.setItem(SYNC_KEY_HASH_STORAGE, clientKey);
+            localStorage.setItem(SYNC_FINGERPRINT_STORAGE, finalFp);
+            localStorage.removeItem(LEGACY_PROFILE_KEY);
+
+            if (input) {
+                input.value = '';
+                input.type = 'password';
+            }
+            const toggleBtn = document.getElementById('toggleSyncPassBtn');
+            if (toggleBtn) toggleBtn.textContent = '显示';
+
+            isSyncAvailable = true;
+            mergeAndSaveLocal(data);
+            updateStatusUI('connected');
+            await pushNow({ manual: false });
+
+            if (typeof showToast === 'function') {
+                showToast(`已连接个人云同步（标识 #${finalFp}）`, 'success');
+            }
+            return true;
+        } catch {
+            updateStatusUI('local');
+            if (typeof showToast === 'function') {
+                showToast('云同步暂不可用，当前仍为本地独立保存', 'warning');
+            }
+            return false;
+        }
+    }
+
+    function disconnectSync() {
+        if (pushTimer) {
+            clearTimeout(pushTimer);
+            pushTimer = null;
+        }
+        pendingKeepalive = false;
+        isSyncAvailable = null;
+        isSyncing = false;
+
+        try {
+            localStorage.removeItem(SYNC_KEY_HASH_STORAGE);
+            localStorage.removeItem(SYNC_FINGERPRINT_STORAGE);
+        } catch {}
+
+        updateStatusUI('local');
+        if (typeof showToast === 'function') {
+            showToast('已断开云同步，切换为本地独立保存', 'info');
+        }
+    }
+
+    async function manualSync() {
+        if (!isConfigured()) {
+            const input = document.getElementById('syncPassphraseInput');
+            if (input && input.value.trim()) {
+                return connectWithPassphrase();
+            }
+            if (input) input.focus();
+            if (typeof showToast === 'function') {
+                showToast('请先输入个人同步口令以开启云同步', 'info');
+            }
+            return false;
+        }
+        isSyncAvailable = null;
         const pulled = await pullAndMerge(true);
         if (pulled) {
             await pushNow({ manual: true });
         }
+        return pulled;
+    }
+
+    function togglePassphraseVisibility() {
+        const input = document.getElementById('syncPassphraseInput');
+        const btn = document.getElementById('toggleSyncPassBtn');
+        if (!input) return;
+        const show = input.type === 'password';
+        input.type = show ? 'text' : 'password';
+        if (btn) btn.textContent = show ? '隐藏' : '显示';
+    }
+
+    function openSyncSettings(event) {
+        if (event && typeof event.stopPropagation === 'function') {
+            event.stopPropagation();
+        }
+        const settingsPanel = document.getElementById('settingsPanel');
+        if (settingsPanel) {
+            if (!settingsPanel.classList.contains('show') && typeof toggleSettings === 'function') {
+                toggleSettings(event);
+            }
+            const section = document.getElementById('cloudSyncSection');
+            if (section) {
+                section.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                section.classList.remove('sync-highlight-ring');
+                void section.offsetWidth;
+                section.classList.add('sync-highlight-ring');
+                setTimeout(() => section.classList.remove('sync-highlight-ring'), 1500);
+            }
+            if (!isConfigured()) {
+                setTimeout(() => {
+                    const input = document.getElementById('syncPassphraseInput');
+                    if (input) input.focus();
+                }, 150);
+            }
+            return;
+        }
+
+        // player.html 无设置面板时的交互
+        if (isConfigured()) {
+            manualSync();
+        } else if (typeof showToast === 'function') {
+            showToast('当前为本地独立保存，可在首页右上角「设置」中设置个人同步口令', 'info');
+        }
     }
 
     function init() {
-        const input = document.getElementById('syncProfileInput');
+        // 清理旧版公共 default 档案标记，绝不自动迁移或同步
+        try {
+            if (localStorage.getItem(LEGACY_PROFILE_KEY) === 'default') {
+                localStorage.removeItem(LEGACY_PROFILE_KEY);
+            }
+        } catch {}
+
+        const input = document.getElementById('syncPassphraseInput');
         if (input) {
-            input.value = getProfile();
-            input.addEventListener('change', () => {
-                setProfile(input.value);
-                pullAndMerge(true);
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    connectWithPassphrase();
+                }
             });
         }
+
+        if (!isConfigured()) {
+            updateStatusUI('local');
+            return;
+        }
+
+        updateStatusUI('syncing');
         if (isAuthedReady()) {
             pullAndMerge(false);
         }
     }
 
+    window.addEventListener('storage', (e) => {
+        if (e.key === SYNC_KEY_HASH_STORAGE || e.key === SYNC_FINGERPRINT_STORAGE) {
+            if (isConfigured()) {
+                isSyncAvailable = null;
+                updateStatusUI('syncing');
+                if (isAuthedReady()) pullAndMerge(false);
+            } else {
+                if (pushTimer) {
+                    clearTimeout(pushTimer);
+                    pushTimer = null;
+                }
+                pendingKeepalive = false;
+                isSyncAvailable = null;
+                updateStatusUI('local');
+            }
+        }
+    });
+
     document.addEventListener('DOMContentLoaded', init);
-    document.addEventListener('passwordVerified', () => pullAndMerge(false));
+    document.addEventListener('passwordVerified', () => {
+        if (isConfigured()) {
+            pullAndMerge(false);
+        } else {
+            updateStatusUI('local');
+        }
+    });
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden' && pendingKeepalive && isSyncAvailable) {
+        if (document.visibilityState === 'hidden' && pendingKeepalive && isConfigured() && isSyncAvailable) {
             if (pushTimer) {
                 clearTimeout(pushTimer);
                 pushTimer = null;
@@ -337,8 +656,12 @@
     });
 
     window.CloudSync = {
-        getProfile,
-        setProfile,
+        isConfigured,
+        getSyncFingerprint,
+        connectWithPassphrase,
+        disconnectSync,
+        togglePassphraseVisibility,
+        openSyncSettings,
         pullAndMerge,
         pushNow,
         schedulePush,

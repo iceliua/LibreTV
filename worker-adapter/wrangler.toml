@@ -1,0 +1,20 @@
+name = "libretv-api-adapter"
+main = "src/worker.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+# 缓存时长（秒），设为 0 可关闭
+CACHE_TTL = "300"
+# 单次上游请求超时（毫秒），建议小于 LibreTV 边缘搜索超时 4500ms
+TIMEOUT_MS = "3800"
+# 是否默认开启签名 M3U8/视频流反代（true / false）
+PROXY_PLAY_URLS = "false"
+
+# 快速单源模式（若同时配置 UPSTREAMS_JSON 且包含 "default"，则以 UPSTREAMS_JSON 为准）
+# UPSTREAM_URL = "https://example.com/api.php/provide/vod"
+# UPSTREAM_TYPE = "auto" # auto | maccms-json | maccms-xml
+# UPSTREAM_NAME = "示例源"
+# UPSTREAM_REFERER = "https://example.com/"
+
+# 多源/自定义映射模式（推荐使用 wrangler secret put 配置 AUTH_TOKEN / STREAM_SECRET）
+# UPSTREAMS_JSON = '{"xml1":{"name":"XML源","type":"maccms-xml","url":"https://example.com/api.php/provide/vod/from/m3u8/at/xml/"},"custom1":{"name":"自定义JSON","type":"json-map","searchUrl":"https://api.example.com/search?q={wd}&page={pg}","detailUrl":"https://api.example.com/detail/{id}","listPath":"data.items","detailPath":"data","fields":{"id":"id","name":"title","pic":"cover","year":"year","type":"category","remarks":"badge","content":"summary","episodesPath":"episodes","episodeName":"label","episodeUrl":"src"}},"mix":{"name":"聚合源","type":"aggregate","sources":["xml1","custom1"]}}'

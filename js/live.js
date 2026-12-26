@@ -1,20 +1,61 @@
 // js/live.js
-// LibreTV 电视直播 / IPTV 模块（支持 M3U / TXT 订阅解析、分组筛选、频道收藏、换台、代理回退）
+// LibreTV 电视直播 / IPTV 模块（内置精选官方公开流、iptv-org 一键订阅、分组筛选、频道收藏、换台、超时与代理回退）
 
 (function () {
     const SUBS_KEY = 'iptvSubscriptions';
     const FAVS_KEY = 'iptvFavorites';
     const CHANNELS_KEY = 'iptvCachedChannels';
     const LAST_URL_KEY = 'iptvLastChannelUrl';
+    const CATALOG_VERSION_KEY = 'iptvDefaultCatalogVersion';
+    const CATALOG_VERSION = '20261226v4';
+    const LOAD_TIMEOUT_MS = 10000;
 
-    // 内置公开测试/示例 HLS 流（开箱即测，不依赖任何盗版源）
-    const DEFAULT_DEMO_CHANNELS = [
-        { name: 'Mux 公开测试流 (1080P)', group: '公开示例频道', logo: '', url: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8' },
-        { name: 'Apple BipBop 高清流', group: '公开示例频道', logo: '', url: 'https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8' },
-        { name: 'Tears of Steel 演示片', group: '公开示例频道', logo: '', url: 'https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8' }
+    // 旧版 3 条演示测试流（用于老用户自动升级迁移）
+    const LEGACY_DEMO_URLS = new Set([
+        'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+        'https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_fmp4/master.m3u8',
+        'https://demo.unified-streaming.com/k8s/features/stable/video/tears-of-steel/tears-of-steel.ism/.m3u8'
+    ]);
+
+    // 内置 17 条实测可用、HTTPS 且支持 CORS 的官方/公开免费直播频道
+    const DEFAULT_LIVE_CHANNELS = [
+        // 华语频道 (9)
+        { name: 'CCTV-4 中文国际', group: '华语频道', logo: '', url: 'https://h5cul1yar48um3t.wcetv.com/hls/cctv4.m3u8' },
+        { name: '浙江国际频道 (1080P)', group: '华语频道', logo: '', url: 'https://ali-m-l.cztv.com/channels/lantian/channel10/1080p.m3u8' },
+        { name: '广东卫视国际', group: '华语频道', logo: '', url: 'https://h5cul1yar48um3t.wcetv.com/hls/gdtv.m3u8' },
+        { name: '贵州卫视 (4K)', group: '华语频道', logo: '', url: 'https://gc6b9g2jvpee.gzstv.com/live/20261203zbtest_4K.m3u8' },
+        { name: '湖南经视', group: '华语频道', logo: '', url: 'https://p8.vzan.com/slowlive/415983998730568937/live.m3u8' },
+        { name: '内蒙古卫视', group: '华语频道', logo: '', url: 'https://cdn4.skygo.mn/live/disk1/NeigMGL/HLSv3-FTA/NeigMGL.m3u8' },
+        { name: '澳门莲花卫视 (720P)', group: '华语频道', logo: '', url: 'https://cdn4.skygo.mn/live/disk1/Lotus/HLSv3-FTA/Lotus.m3u8' },
+        { name: '兰州新闻综合 (HD)', group: '华语频道', logo: '', url: 'https://liveplus.lzr.com.cn/xwzh/HD/live.m3u8' },
+        { name: '兰州文旅频道 (HD)', group: '华语频道', logo: '', url: 'https://liveplus.lzr.com.cn/wlpd/HD/live.m3u8' },
+
+        // 国际新闻 (5)
+        { name: 'CNA 新加坡亚洲新闻台 (1080P)', group: '国际新闻', logo: '', url: 'https://d2e1asnsl7br7b.cloudfront.net/7782e205e72f43aeb4a48ec97f66ebbe/index.m3u8' },
+        { name: 'Bloomberg 彭博亚太财经', group: '国际新闻', logo: '', url: 'https://www.bloomberg.com/media-manifest/streams/asia.m3u8' },
+        { name: 'DW 德国之声 (英语)', group: '国际新闻', logo: '', url: 'https://dwamdstream102.akamaized.net/hls/live/2015525/dwstream102/master.m3u8' },
+        { name: 'France 24 法兰西24 (英语)', group: '国际新闻', logo: '', url: 'https://live.france24.com/hls/live/2037218/F24_EN_HI_HLS/master_5000.m3u8' },
+        { name: 'Arirang 韩国阿里郎TV', group: '国际新闻', logo: '', url: 'https://amdlive-ch01-ctnd-com.akamaized.net/arirang_1ch/smil:arirang_1ch.smil/playlist.m3u8' },
+
+        // 影视纪实与少儿 (3)
+        { name: 'KCM 亚洲影剧 (1080P)', group: '影视纪实与少儿', logo: '', url: 'https://cdn-apse1-prod.tsv2.amagi.tv/linear/amg02159-kcglobalmediasi-kcm-asia-hls-sooka-sooka/playlist.m3u8' },
+        { name: 'Love Nature 自然纪录片 (1080P)', group: '影视纪实与少儿', logo: '', url: 'https://mumbai-edge.smartplaytv.in/LoveNature/index.m3u8' },
+        { name: 'BabyFirst 宝宝启蒙 (720P)', group: '影视纪实与少儿', logo: '', url: 'https://cdn.fast.jwp.services/v1/channel/1_jB6940Ei_TvhvIHDL/manifest.m3u8' }
     ];
 
-    function parseM3UPlaylist(text) {
+    // 官方公开推荐源（iptv-org，支持 CORS 直连）
+    const PRESET_PUBLIC_PLAYLISTS = [
+        { name: '🇨🇳 全部华语频道', url: 'https://iptv-org.github.io/iptv/languages/zho.m3u' },
+        { name: '📺 中国大陆', url: 'https://iptv-org.github.io/iptv/countries/cn.m3u' },
+        { name: '🇭🇰 香港地区', url: 'https://iptv-org.github.io/iptv/countries/hk.m3u' },
+        { name: '🇹🇼 台湾地区', url: 'https://iptv-org.github.io/iptv/countries/tw.m3u' },
+        { name: '🇸🇬 新加坡', url: 'https://iptv-org.github.io/iptv/countries/sg.m3u' },
+        { name: '🌍 国际新闻', url: 'https://iptv-org.github.io/iptv/categories/news.m3u' },
+        { name: '🎬 纪录片', url: 'https://iptv-org.github.io/iptv/categories/documentary.m3u' }
+    ];
+
+    function parseM3UPlaylist(text, options = {}) {
+        const httpsOnly = Boolean(options.httpsOnly);
         const raw = String(text || '').replace(/^\uFEFF/, '');
         const lines = raw.split(/\r?\n/);
         const channels = [];
@@ -27,6 +68,7 @@
             const cleanUrl = String(url || '').trim();
             const cleanName = String(name || '').trim() || '未命名频道';
             if (!/^https?:\/\//i.test(cleanUrl)) return;
+            if (httpsOnly && !/^https:\/\//i.test(cleanUrl)) return;
             if (seenUrls.has(cleanUrl)) return;
             seenUrls.add(cleanUrl);
             channels.push({
@@ -96,10 +138,12 @@
         return channels;
     }
 
-    // 导出解析器供 Node 单元测试使用
+    // 导出解析器与内置列表供 Node 单元测试使用
     window.LiveTVParser = {
         parseM3UPlaylist,
-        DEFAULT_DEMO_CHANNELS
+        DEFAULT_DEMO_CHANNELS: DEFAULT_LIVE_CHANNELS,
+        DEFAULT_LIVE_CHANNELS,
+        PRESET_PUBLIC_PLAYLISTS
     };
 
     if (typeof document === 'undefined') return;
@@ -109,10 +153,14 @@
     let activeGroup = '全部';
     let searchTerm = '';
     let currentChannelUrl = '';
+    let currentPlayProxied = false;
     let art = null;
     let currentHls = null;
     let subscriptions = [];
     let favorites = new Set();
+    let playToken = 0;
+    let loadTimeoutId = null;
+    let mutedAutoplayToastShown = false;
 
     function escapeHtml(str) {
         return String(str == null ? '' : str)
@@ -120,6 +168,13 @@
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;');
+    }
+
+    function clearLoadTimeout() {
+        if (loadTimeoutId) {
+            clearTimeout(loadTimeoutId);
+            loadTimeoutId = null;
+        }
     }
 
     function loadState() {
@@ -135,23 +190,45 @@
         } catch {
             favorites = new Set();
         }
+
+        let cached = [];
         try {
-            const cached = JSON.parse(localStorage.getItem(CHANNELS_KEY) || '[]');
-            if (Array.isArray(cached) && cached.length > 0) {
-                allChannels = cached;
-            } else {
-                allChannels = [...DEFAULT_DEMO_CHANNELS];
-            }
+            const parsed = JSON.parse(localStorage.getItem(CHANNELS_KEY) || '[]');
+            if (Array.isArray(parsed)) cached = parsed;
         } catch {
-            allChannels = [...DEFAULT_DEMO_CHANNELS];
+            cached = [];
         }
-        currentChannelUrl = localStorage.getItem(LAST_URL_KEY) || (allChannels[0]?.url || '');
+
+        const isOnlyLegacyDemo =
+            cached.length > 0 &&
+            subscriptions.length === 0 &&
+            cached.every(c => c && LEGACY_DEMO_URLS.has(c.url));
+
+        if (cached.length === 0 || isOnlyLegacyDemo) {
+            allChannels = [...DEFAULT_LIVE_CHANNELS];
+            try {
+                localStorage.setItem(CHANNELS_KEY, JSON.stringify(allChannels));
+                localStorage.setItem(CATALOG_VERSION_KEY, CATALOG_VERSION);
+            } catch {}
+        } else {
+            allChannels = cached;
+        }
+
+        const lastUrl = localStorage.getItem(LAST_URL_KEY) || '';
+        if (!lastUrl || (isOnlyLegacyDemo && LEGACY_DEMO_URLS.has(lastUrl))) {
+            currentChannelUrl = allChannels[0]?.url || '';
+        } else {
+            currentChannelUrl = allChannels.some(c => c.url === lastUrl)
+                ? lastUrl
+                : (allChannels[0]?.url || '');
+        }
     }
 
     function saveChannels(channels) {
-        allChannels = channels.length > 0 ? channels : [...DEFAULT_DEMO_CHANNELS];
+        allChannels = channels.length > 0 ? channels : [...DEFAULT_LIVE_CHANNELS];
         try {
             localStorage.setItem(CHANNELS_KEY, JSON.stringify(allChannels.slice(0, 1500)));
+            localStorage.setItem(CATALOG_VERSION_KEY, CATALOG_VERSION);
         } catch {}
     }
 
@@ -272,7 +349,12 @@
         const groupEl = document.getElementById('liveCurrentGroup');
         const favBtn = document.getElementById('liveFavCurrentBtn');
         if (nameEl) nameEl.textContent = ch ? ch.name : '请选择频道';
-        if (groupEl) groupEl.textContent = ch ? (ch.group || '直播') : '';
+        if (groupEl) {
+            const baseGroup = ch ? (ch.group || '直播') : '';
+            groupEl.textContent = ch
+                ? (currentPlayProxied ? `${baseGroup} · 代理加速` : baseGroup)
+                : '';
+        }
         if (favBtn) {
             const isFav = ch && favorites.has(ch.url);
             favBtn.textContent = isFav ? '★ 已收藏' : '☆ 收藏';
@@ -280,32 +362,108 @@
         }
     }
 
-    function playChannel(ch, hasTriedProxy = false) {
+    function destroyPlayerInstances() {
+        if (currentHls) {
+            try { currentHls.destroy(); } catch {}
+            currentHls = null;
+        }
+        if (art) {
+            try { art.destroy(); } catch {}
+            art = null;
+        }
+    }
+
+    function playChannel(ch, forceProxy = false) {
         if (!ch || !ch.url) return;
+        const myToken = ++playToken;
+        clearLoadTimeout();
         currentChannelUrl = ch.url;
+        currentPlayProxied = Boolean(forceProxy);
         localStorage.setItem(LAST_URL_KEY, ch.url);
         updateCurrentChannelBar();
         renderChannelList();
 
         const errorEl = document.getElementById('liveError');
         const loadingEl = document.getElementById('liveLoading');
+        const hideLoading = () => {
+            if (myToken !== playToken) return;
+            clearLoadTimeout();
+            if (loadingEl) loadingEl.style.display = 'none';
+        };
+        const showError = () => {
+            if (myToken !== playToken) return;
+            clearLoadTimeout();
+            if (loadingEl) loadingEl.style.display = 'none';
+            if (errorEl) errorEl.style.display = 'flex';
+        };
+
         if (errorEl) errorEl.style.display = 'none';
         if (loadingEl) loadingEl.style.display = 'flex';
+        destroyPlayerInstances();
 
-        if (art) {
-            try { art.destroy(); } catch {}
-            art = null;
-        }
-        if (currentHls) {
-            try { currentHls.destroy(); } catch {}
-            currentHls = null;
-        }
+        const tryFallbackProxy = () => {
+            if (myToken !== playToken || currentPlayProxied) {
+                showError();
+                return;
+            }
+            currentPlayProxied = true;
+            updateCurrentChannelBar();
+            const rawProxy = PROXY_URL + encodeURIComponent(ch.url);
+            const build = window.ProxyAuth?.addAuthToProxyUrl
+                ? window.ProxyAuth.addAuthToProxyUrl(rawProxy)
+                : Promise.resolve(rawProxy);
+            build.then(pUrl => {
+                if (myToken !== playToken) return;
+                destroyPlayerInstances();
+                startArt(pUrl, true);
+            }).catch(() => {
+                showError();
+            });
+        };
 
-        const targetUrl = hasTriedProxy
-            ? null
-            : ch.url;
+        const attemptAutoplay = (video) => {
+            if (!video || myToken !== playToken) return;
+            const p = video.play();
+            if (p && typeof p.catch === 'function') {
+                p.catch(() => {
+                    if (myToken !== playToken) return;
+                    // 浏览器拦截有声自动播放时，先静音自动起播，避免黑屏卡在加载遮罩
+                    video.muted = true;
+                    const p2 = video.play();
+                    if (p2 && typeof p2.then === 'function') {
+                        p2.then(() => {
+                            if (myToken !== playToken) return;
+                            hideLoading();
+                            if (!mutedAutoplayToastShown && typeof showToast === 'function') {
+                                mutedAutoplayToastShown = true;
+                                showToast('已静音自动起播，点击音量图标开启声音', 'info');
+                            }
+                        }).catch(() => {
+                            // 即使静音播放也被拦截，也要移除加载遮罩让用户直接点击播放按钮
+                            hideLoading();
+                        });
+                    } else {
+                        hideLoading();
+                    }
+                });
+            }
+        };
+
+        const armTimeout = (proxied) => {
+            clearLoadTimeout();
+            loadTimeoutId = setTimeout(() => {
+                if (myToken !== playToken) return;
+                if (!proxied) {
+                    tryFallbackProxy();
+                } else {
+                    showError();
+                }
+            }, LOAD_TIMEOUT_MS);
+        };
 
         const startArt = (streamUrl, proxied) => {
+            if (myToken !== playToken) return;
+            armTimeout(proxied);
             art = new Artplayer({
                 container: '#livePlayer',
                 url: streamUrl,
@@ -323,7 +481,20 @@
                 moreVideoAttr: { crossOrigin: 'anonymous' },
                 customType: {
                     m3u8: function (video, url) {
-                        if (Hls.isSupported()) {
+                        if (myToken !== playToken) return;
+                        let started = false;
+                        const markReady = () => {
+                            if (myToken !== playToken) return;
+                            started = true;
+                            hideLoading();
+                            if (errorEl) errorEl.style.display = 'none';
+                        };
+
+                        video.addEventListener('playing', markReady);
+                        video.addEventListener('canplay', markReady);
+                        video.addEventListener('loadeddata', markReady);
+
+                        if (typeof Hls !== 'undefined' && Hls.isSupported()) {
                             const hls = new Hls({
                                 enableWorker: true,
                                 lowLatencyMode: true,
@@ -332,51 +503,47 @@
                                 fragLoadingMaxRetry: 3
                             });
                             currentHls = hls;
-                            let started = false;
-                            video.addEventListener('playing', () => {
-                                started = true;
-                                if (loadingEl) loadingEl.style.display = 'none';
-                                if (errorEl) errorEl.style.display = 'none';
-                            });
                             hls.loadSource(url);
                             hls.attachMedia(video);
                             hls.on(Hls.Events.MANIFEST_PARSED, () => {
-                                video.play().catch(() => {});
+                                if (myToken !== playToken) return;
+                                attemptAutoplay(video);
                             });
                             hls.on(Hls.Events.ERROR, (ev, data) => {
-                                if (data.fatal && !started) {
+                                if (myToken !== playToken) return;
+                                if (data && data.fatal && !started) {
                                     if (!proxied && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-                                        const rawProxy = PROXY_URL + encodeURIComponent(ch.url);
-                                        const build = window.ProxyAuth?.addAuthToProxyUrl
-                                            ? window.ProxyAuth.addAuthToProxyUrl(rawProxy)
-                                            : Promise.resolve(rawProxy);
-                                        build.then(pUrl => {
-                                            if (art) { try { art.destroy(); } catch {} }
-                                            startArt(pUrl, true);
-                                        }).catch(() => {
-                                            if (loadingEl) loadingEl.style.display = 'none';
-                                            if (errorEl) errorEl.style.display = 'flex';
-                                        });
+                                        tryFallbackProxy();
                                     } else {
-                                        if (loadingEl) loadingEl.style.display = 'none';
-                                        if (errorEl) errorEl.style.display = 'flex';
+                                        showError();
                                     }
                                 }
                             });
                         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
                             video.src = url;
                             video.addEventListener('loadedmetadata', () => {
-                                if (loadingEl) loadingEl.style.display = 'none';
-                                video.play().catch(() => {});
+                                if (myToken !== playToken) return;
+                                hideLoading();
+                                attemptAutoplay(video);
                             });
+                            video.addEventListener('error', () => {
+                                if (myToken !== playToken || started) return;
+                                if (!proxied) tryFallbackProxy();
+                                else showError();
+                            });
+                        } else {
+                            showError();
                         }
                     }
                 }
             });
         };
 
-        if (targetUrl) {
-            startArt(targetUrl, false);
+        if (forceProxy) {
+            currentPlayProxied = false;
+            tryFallbackProxy();
+        } else {
+            startArt(ch.url, false);
         }
     }
 
@@ -389,31 +556,74 @@
         playChannel(list[nextIdx]);
     }
 
-    async function fetchAndParseSubscription(url) {
-        const rawProxy = PROXY_URL + encodeURIComponent(url);
-        const signed = window.ProxyAuth?.addAuthToProxyUrl
-            ? await window.ProxyAuth.addAuthToProxyUrl(rawProxy)
-            : rawProxy;
-        const resp = await fetch(signed);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const text = await resp.text();
-        return parseM3UPlaylist(text);
+    async function fetchAndParseSubscription(url, options = {}) {
+        const httpsOnly = options.httpsOnly !== undefined
+            ? Boolean(options.httpsOnly)
+            : (typeof location !== 'undefined' && location.protocol === 'https:');
+
+        let text = '';
+        // 优先直连（iptv-org 等公开源均支持 CORS: *），失败后再走站内代理回退
+        try {
+            const resp = await fetch(url, { cache: 'no-store' });
+            if (resp.ok) {
+                text = await resp.text();
+            } else {
+                throw new Error(`HTTP ${resp.status}`);
+            }
+        } catch {
+            const rawProxy = PROXY_URL + encodeURIComponent(url);
+            const signed = window.ProxyAuth?.addAuthToProxyUrl
+                ? await window.ProxyAuth.addAuthToProxyUrl(rawProxy)
+                : rawProxy;
+            const resp = await fetch(signed);
+            if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+            text = await resp.text();
+        }
+
+        return parseM3UPlaylist(text, { httpsOnly });
+    }
+
+    function mergeImportedChannels(parsed) {
+        const seen = new Set(parsed.map(p => p.url));
+        return [...parsed, ...allChannels.filter(c => !seen.has(c.url))];
     }
 
     function showImportLiveModal() {
         const old = document.getElementById('importLiveModal');
         if (old) old.remove();
 
+        const defaultHttpsOnly = (typeof location === 'undefined') ? true : (location.protocol === 'https:' || true);
+
         const modal = document.createElement('div');
         modal.id = 'importLiveModal';
         modal.className = 'fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-[70] p-4';
         modal.innerHTML = `
-            <div class="bg-[#0f172a] border border-white/15 rounded-2xl p-6 w-full max-w-xl max-h-[90vh] flex flex-col shadow-2xl">
-                <div class="flex items-center justify-between mb-4">
+            <div class="bg-[#0f172a] border border-white/15 rounded-2xl p-6 w-full max-w-xl max-h-[90vh] flex flex-col shadow-2xl overflow-y-auto">
+                <div class="flex items-center justify-between mb-3">
                     <h3 class="text-lg font-bold text-white">导入 M3U / TXT 直播源</h3>
                     <button id="closeLiveModal" class="text-gray-400 hover:text-white text-2xl leading-none">&times;</button>
                 </div>
-                <p class="text-xs text-gray-400 mb-3">支持标准 <code class="text-cyan-300">.m3u / .m3u8</code> 与 <code class="text-cyan-300">#genre#</code> TXT 格式。全部保存在你的浏览器本地。</p>
+
+                <!-- 一键导入官方公开推荐源 (iptv-org) -->
+                <div class="mb-4 p-3 rounded-xl bg-white/5 border border-white/10">
+                    <div class="flex items-center justify-between gap-2 mb-2">
+                        <span class="text-xs font-semibold text-cyan-300">一键导入公开推荐源 (IPTV-org)</span>
+                        <label class="flex items-center gap-1.5 text-[11px] text-gray-300 cursor-pointer select-none">
+                            <input id="liveHttpsOnlyToggle" type="checkbox" ${defaultHttpsOnly ? 'checked' : ''} class="accent-cyan-500">
+                            <span>仅保留 HTTPS 频道</span>
+                        </label>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5">
+                        ${PRESET_PUBLIC_PLAYLISTS.map((p, idx) => `
+                            <button type="button" data-preset-idx="${idx}"
+                                    class="px-2.5 py-1 rounded-full text-xs bg-white/10 hover:bg-cyan-500 hover:text-black text-gray-200 border border-white/10 transition-all">
+                                ${escapeHtml(p.name)}
+                            </button>
+                        `).join('')}
+                    </div>
+                </div>
+
+                <p class="text-xs text-gray-400 mb-2">支持标准 <code class="text-cyan-300">.m3u / .m3u8</code> 与 <code class="text-cyan-300">#genre#</code> TXT 格式。全部保存在你的浏览器本地。</p>
                 <input id="liveSubNameInput" type="text" placeholder="订阅名称（可选，如：我的直播源）"
                        class="w-full bg-black/40 border border-white/15 text-white px-3 py-2 rounded-lg text-xs mb-2 focus:outline-none focus:border-cyan-400">
                 <div class="flex gap-2 mb-3">
@@ -421,10 +631,10 @@
                            class="flex-1 bg-black/40 border border-white/15 text-white px-3 py-2 rounded-lg text-xs focus:outline-none focus:border-cyan-400 min-w-0">
                     <button id="liveFetchSubBtn" class="px-3.5 py-2 bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-semibold rounded-lg flex-shrink-0">拉取并导入</button>
                 </div>
-                <textarea id="liveSubTextArea" rows="5" placeholder="或直接粘贴 M3U / TXT 频道内容..."
+                <textarea id="liveSubTextArea" rows="4" placeholder="或直接粘贴 M3U / TXT 频道内容..."
                           class="w-full bg-black/40 border border-white/15 text-white px-3 py-2 rounded-lg text-xs font-mono mb-3 focus:outline-none focus:border-cyan-400"></textarea>
                 <div class="flex items-center justify-between mb-4">
-                    <button id="liveResetDemoBtn" class="px-3 py-1.5 bg-white/10 hover:bg-white/20 text-gray-300 text-xs rounded-lg">恢复公开示例</button>
+                    <button id="liveResetDemoBtn" class="px-3 py-1.5 bg-white/10 hover:bg-white/20 text-gray-300 text-xs rounded-lg">恢复内置精选频道</button>
                     <div class="flex gap-2">
                         <button id="liveCancelBtn" class="px-4 py-1.5 bg-white/10 hover:bg-white/20 text-gray-200 text-xs rounded-lg">关闭</button>
                         <button id="liveImportTextBtn" class="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold rounded-lg">导入文本</button>
@@ -432,14 +642,17 @@
                 </div>
                 <div class="border-t border-white/10 pt-3">
                     <div class="text-xs text-gray-400 mb-2">已保存订阅（${subscriptions.length}）</div>
-                    <div id="liveSubsList" class="space-y-1.5 max-h-32 overflow-y-auto">
+                    <div id="liveSubsList" class="space-y-1.5 max-h-36 overflow-y-auto">
                         ${subscriptions.length === 0 ? '<div class="text-xs text-gray-500">暂无订阅</div>' : subscriptions.map((s, idx) => `
                             <div class="flex items-center justify-between gap-2 bg-white/5 px-2.5 py-1.5 rounded-lg text-xs">
                                 <div class="min-w-0 flex-1">
                                     <div class="text-white truncate">${escapeHtml(s.name)} (${s.count} 频道)</div>
                                     <div class="text-[10px] text-gray-400 truncate">${escapeHtml(s.url)}</div>
                                 </div>
-                                <button data-del-sub="${idx}" class="text-red-400 hover:text-red-300 px-1.5">删除</button>
+                                <div class="flex items-center gap-2 flex-shrink-0">
+                                    <button data-refresh-sub="${idx}" class="text-cyan-400 hover:text-cyan-300 px-1">刷新</button>
+                                    <button data-del-sub="${idx}" class="text-red-400 hover:text-red-300 px-1">删除</button>
+                                </div>
                             </div>
                         `).join('')}
                     </div>
@@ -449,46 +662,32 @@
         document.body.appendChild(modal);
 
         const close = () => modal.remove();
-        modal.querySelector('#closeLiveModal').onclick = close;
-        modal.querySelector('#liveCancelBtn').onclick = close;
-        modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+        const getHttpsOnly = () => Boolean(modal.querySelector('#liveHttpsOnlyToggle')?.checked);
 
-        modal.querySelector('#liveResetDemoBtn').onclick = () => {
-            saveChannels([...DEFAULT_DEMO_CHANNELS]);
-            activeGroup = '全部';
-            renderGroupTabs();
-            renderChannelList();
-            if (allChannels[0]) playChannel(allChannels[0]);
-            showToast && showToast('已恢复公开示例频道', 'info');
-            close();
-        };
-
-        modal.querySelectorAll('[data-del-sub]').forEach(btn => {
-            btn.onclick = () => {
-                const idx = parseInt(btn.dataset.delSub, 10);
-                subscriptions.splice(idx, 1);
-                saveSubscriptions();
-                showImportLiveModal();
-            };
-        });
-
-        modal.querySelector('#liveFetchSubBtn').onclick = async () => {
-            const url = modal.querySelector('#liveSubUrlInput').value.trim();
-            const name = modal.querySelector('#liveSubNameInput').value.trim() || '自定义直播源';
+        const importRemoteSubscription = async (url, name, existingIdx = -1) => {
             if (!/^https?:\/\//i.test(url)) {
                 showToast && showToast('请输入有效的 http:// 或 https:// 订阅地址', 'warning');
                 return;
             }
             try {
-                showToast && showToast('正在拉取直播源...', 'info');
-                const parsed = await fetchAndParseSubscription(url);
+                showToast && showToast(`正在拉取「${name}」...`, 'info');
+                const parsed = await fetchAndParseSubscription(url, { httpsOnly: getHttpsOnly() });
                 if (parsed.length === 0) {
-                    showToast && showToast('未解析出有效频道，请检查格式', 'warning');
+                    showToast && showToast('未解析出有效频道，可取消勾选“仅保留 HTTPS 频道”后重试', 'warning');
                     return;
                 }
-                const merged = [...parsed, ...allChannels.filter(c => !parsed.some(p => p.url === c.url))];
+                const merged = mergeImportedChannels(parsed);
                 saveChannels(merged);
-                subscriptions.unshift({ name, url, count: parsed.length, updatedAt: Date.now() });
+                if (existingIdx >= 0 && subscriptions[existingIdx]) {
+                    subscriptions[existingIdx] = { ...subscriptions[existingIdx], count: parsed.length, updatedAt: Date.now() };
+                } else {
+                    const dupIdx = subscriptions.findIndex(s => s.url === url);
+                    if (dupIdx >= 0) {
+                        subscriptions[dupIdx] = { ...subscriptions[dupIdx], name, count: parsed.length, updatedAt: Date.now() };
+                    } else {
+                        subscriptions.unshift({ name, url, count: parsed.length, updatedAt: Date.now() });
+                    }
+                }
                 saveSubscriptions();
                 activeGroup = '全部';
                 renderGroupTabs();
@@ -501,18 +700,62 @@
             }
         };
 
+        modal.querySelector('#closeLiveModal').onclick = close;
+        modal.querySelector('#liveCancelBtn').onclick = close;
+        modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+
+        modal.querySelectorAll('[data-preset-idx]').forEach(btn => {
+            btn.onclick = () => {
+                const preset = PRESET_PUBLIC_PLAYLISTS[parseInt(btn.dataset.presetIdx, 10)];
+                if (preset) importRemoteSubscription(preset.url, preset.name);
+            };
+        });
+
+        modal.querySelector('#liveResetDemoBtn').onclick = () => {
+            saveChannels([...DEFAULT_LIVE_CHANNELS]);
+            activeGroup = '全部';
+            renderGroupTabs();
+            renderChannelList();
+            if (allChannels[0]) playChannel(allChannels[0]);
+            showToast && showToast(`已恢复 ${DEFAULT_LIVE_CHANNELS.length} 个内置精选频道`, 'info');
+            close();
+        };
+
+        modal.querySelectorAll('[data-refresh-sub]').forEach(btn => {
+            btn.onclick = () => {
+                const idx = parseInt(btn.dataset.refreshSub, 10);
+                const sub = subscriptions[idx];
+                if (sub) importRemoteSubscription(sub.url, sub.name, idx);
+            };
+        });
+
+        modal.querySelectorAll('[data-del-sub]').forEach(btn => {
+            btn.onclick = () => {
+                const idx = parseInt(btn.dataset.delSub, 10);
+                subscriptions.splice(idx, 1);
+                saveSubscriptions();
+                showImportLiveModal();
+            };
+        });
+
+        modal.querySelector('#liveFetchSubBtn').onclick = () => {
+            const url = modal.querySelector('#liveSubUrlInput').value.trim();
+            const name = modal.querySelector('#liveSubNameInput').value.trim() || '自定义直播源';
+            importRemoteSubscription(url, name);
+        };
+
         modal.querySelector('#liveImportTextBtn').onclick = () => {
             const raw = modal.querySelector('#liveSubTextArea').value.trim();
             if (!raw) {
                 showToast && showToast('请粘贴 M3U 或 TXT 频道列表', 'warning');
                 return;
             }
-            const parsed = parseM3UPlaylist(raw);
+            const parsed = parseM3UPlaylist(raw, { httpsOnly: getHttpsOnly() });
             if (parsed.length === 0) {
-                showToast && showToast('未解析出有效频道，请检查格式', 'warning');
+                showToast && showToast('未解析出有效频道，请检查格式或取消仅 HTTPS 限制', 'warning');
                 return;
             }
-            const merged = [...parsed, ...allChannels.filter(c => !parsed.some(p => p.url === c.url))];
+            const merged = mergeImportedChannels(parsed);
             saveChannels(merged);
             activeGroup = '全部';
             renderGroupTabs();
@@ -541,11 +784,20 @@
         const nextBtn = document.getElementById('liveNextBtn');
         const favBtn = document.getElementById('liveFavCurrentBtn');
         const importBtn = document.getElementById('liveImportBtn');
+        const retryBtn = document.getElementById('liveRetryBtn');
+        const errorNextBtn = document.getElementById('liveErrorNextBtn');
 
         if (prevBtn) prevBtn.onclick = () => switchAdjacentChannel(-1);
         if (nextBtn) nextBtn.onclick = () => switchAdjacentChannel(1);
         if (favBtn) favBtn.onclick = () => toggleFavoriteChannel(currentChannelUrl);
         if (importBtn) importBtn.onclick = showImportLiveModal;
+        if (retryBtn) {
+            retryBtn.onclick = () => {
+                const ch = allChannels.find(c => c.url === currentChannelUrl);
+                if (ch) playChannel(ch, false);
+            };
+        }
+        if (errorNextBtn) errorNextBtn.onclick = () => switchAdjacentChannel(1);
 
         document.addEventListener('keydown', (e) => {
             if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;

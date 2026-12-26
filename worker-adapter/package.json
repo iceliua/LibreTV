@@ -1,0 +1,12 @@
+{
+  "name": "libretv-api-adapter",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency Cloudflare Worker adapter converting XML/non-standard JSON/multi-source APIs to MacCMS v10 JSON for LibreTV",
+  "scripts": {
+    "test": "node --test test/worker.test.mjs",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  }
+}

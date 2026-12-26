@@ -1,0 +1,375 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import worker, { encodeSafeId, decodeSafeId, isBlockedTargetUrl } from '../src/worker.js';
+
+const ORIGINAL_FETCH = globalThis.fetch;
+
+function hmacHex(secret, msg) {
+    return crypto.createHmac('sha256', secret).update(msg).digest('hex');
+}
+
+function assertLibreTvCompatible(data) {
+    assert.equal(data.code, 1);
+    assert.ok(Array.isArray(data.list), 'data.list must be an array');
+    for (const item of data.list) {
+        assert.match(item.vod_id, /^[\w-]+$/, `Invalid vod_id for LibreTV: ${item.vod_id}`);
+        assert.ok(typeof item.vod_name === 'string' && item.vod_name.length > 0);
+        if (item.vod_play_url) {
+            // 复刻 LibreTV js/api.js 的播放地址解析逻辑
+            const playSources = item.vod_play_url.split('$$$');
+            const episodeList = playSources[0].split('#');
+            const urls = episodeList
+                .map(ep => {
+                    const parts = ep.split('$');
+                    return parts.length > 1 ? parts[1] : '';
+                })
+                .filter(u => u && (u.startsWith('http://') || u.startsWith('https://')));
+            assert.ok(urls.length > 0, `playSources[0] must yield valid http(s) URLs, got: ${playSources[0]}`);
+        }
+    }
+}
+
+test.afterEach(() => {
+    globalThis.fetch = ORIGINAL_FETCH;
+});
+
+test('health endpoint returns ok without leaking secrets or upstream URLs', async () => {
+    const env = {
+        AUTH_TOKEN: 'super-secret-token',
+        STREAM_SECRET: 'stream-secret',
+        UPSTREAMS_JSON: JSON.stringify({
+            srcA: { name: 'A', type: 'maccms-json', url: 'https://private-upstream.example/api', headers: { Authorization: 'Bearer xyz' } }
+        })
+    };
+    const res = await worker.fetch(new Request('https://adapter.example/health'), env);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.status, 'ok');
+    assert.equal(body.authRequired, true);
+    assert.deepEqual(body.sources, ['srcA']);
+    const raw = JSON.stringify(body);
+    assert.ok(!raw.includes('super-secret-token'));
+    assert.ok(!raw.includes('stream-secret'));
+    assert.ok(!raw.includes('private-upstream.example'));
+    assert.ok(!raw.includes('Bearer xyz'));
+});
+
+test('safe vod_id round-trip for slashes, dots, and Chinese characters', () => {
+    const cases = ['12345', 'abc_def-99', 'movie/2026/三体:第1季', 'b64_already_prefixed', 'agg_collision'];
+    for (const raw of cases) {
+        const safe = encodeSafeId(raw);
+        assert.match(safe, /^[\w-]+$/);
+        assert.equal(decodeSafeId(safe), raw);
+    }
+});
+
+test('path-based token auth and double-question-mark recovery', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+        code: 1,
+        page: 1,
+        pagecount: 1,
+        list: [{
+            vod_id: '101',
+            vod_name: '测试片',
+            vod_play_from: 'm3u8',
+            vod_play_url: 'HD$https://cdn.example/test.m3u8'
+        }]
+    }), { headers: { 'content-type': 'application/json' } });
+
+    const env = {
+        AUTH_TOKEN: 'tok_abc123',
+        UPSTREAM_URL: 'https://up.example/api.php/provide/vod'
+    };
+
+    const unauth = await worker.fetch(new Request('https://adapter.example/api?ac=videolist&wd=测试'), env);
+    assert.equal(unauth.status, 401);
+
+    const wrong = await worker.fetch(new Request('https://adapter.example/t/wrong/api?ac=videolist&wd=测试'), env);
+    assert.equal(wrong.status, 401);
+
+    const okPath = await worker.fetch(new Request('https://adapter.example/t/tok_abc123/api?ac=videolist&wd=测试'), env);
+    assert.equal(okPath.status, 200);
+    assertLibreTvCompatible(await okPath.json());
+
+    // 兼容 LibreTV 误拼接出的双问号 ?token=... ?ac=videolist
+    const doubleQ = await worker.fetch(new Request('https://adapter.example/api?token=tok_abc123?ac=videolist&wd=测试'), env);
+    assert.equal(doubleQ.status, 200);
+    assertLibreTvCompatible(await doubleQ.json());
+});
+
+test('maccms-json prioritizes direct m3u8 line over html embed line', async () => {
+    globalThis.fetch = async () => new Response(JSON.stringify({
+        code: 1,
+        page: 1,
+        pagecount: 1,
+        list: [{
+            vod_id: '55',
+            vod_name: '流浪地球',
+            vod_pic: '//img.example/poster.jpg',
+            vod_content: '<p>科幻大片</p>',
+            vod_play_from: 'webplayer$$$hls_m3u8',
+            vod_play_url: '第1集$https://embed.example/share/55.html#第2集$https://embed.example/share/56.html$$$第1集$https://cdn.example/1.m3u8#第2集$https://cdn.example/2.m3u8'
+        }]
+    }), { headers: { 'content-type': 'application/json' } });
+
+    const env = { UPSTREAM_URL: 'https://up.example/api.php/provide/vod' };
+    const res = await worker.fetch(new Request('https://adapter.example/api?ac=videolist&wd=流浪地球'), env);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assertLibreTvCompatible(data);
+    assert.equal(data.list[0].vod_pic, 'https://img.example/poster.jpg');
+    assert.equal(data.list[0].vod_content, '科幻大片');
+    assert.equal(data.list[0].vod_play_from.split('$$$')[0], 'hls_m3u8');
+    assert.ok(data.list[0].vod_play_url.split('$$$')[0].includes('.m3u8'));
+});
+
+test('maccms-xml auto-detection parses CDATA, entities, and sorts play lines', async () => {
+    const xml = `<?xml version="1.0" encoding="utf-8"?>
+    <rss version="5.1">
+      <list page="1" pagecount="3" pagesize="20" recordcount="42">
+        <video>
+          <id>888</id>
+          <name><![CDATA[Tom & Jerry <Classic>]]></name>
+          <type>动漫</type>
+          <pic><![CDATA[//img.example/tj.jpg]]></pic>
+          <year>2024</year>
+          <note><![CDATA[更新至10集]]></note>
+          <des><![CDATA[<b>经典</b> &amp; 搞笑]]></des>
+          <dl>
+            <dd flag="iframe"><![CDATA[第1集$https://player.example/embed/1.html]]></dd>
+            <dd flag="ffm3u8"><![CDATA[第1集$https://cdn.example/ep1.m3u8#第2集$https://cdn.example/ep2.m3u8]]></dd>
+          </dl>
+        </video>
+      </list>
+    </rss>`;
+
+    globalThis.fetch = async () => new Response(xml, { headers: { 'content-type': 'text/xml; charset=utf-8' } });
+    const env = { UPSTREAM_URL: 'https://xml.example/api.php/provide/vod/at/xml/', UPSTREAM_TYPE: 'auto' };
+    const res = await worker.fetch(new Request('https://adapter.example/api?ac=videolist&wd=tom'), env);
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assertLibreTvCompatible(data);
+    assert.equal(data.pagecount, 3);
+    assert.equal(data.total, 42);
+    assert.equal(data.list[0].vod_name, 'Tom & Jerry <Classic>');
+    assert.equal(data.list[0].vod_pic, 'https://img.example/tj.jpg');
+    assert.equal(data.list[0].vod_remarks, '更新至10集');
+    assert.equal(data.list[0].vod_content, '经典 & 搞笑');
+    assert.equal(data.list[0].vod_play_from.split('$$$')[0], 'ffm3u8');
+});
+
+test('json-map converts non-standard search/detail JSON and round-trips special vod_id', async () => {
+    const calledUrls = [];
+    globalThis.fetch = async (url) => {
+        calledUrls.push(String(url));
+        if (String(url).includes('/search?')) {
+            return new Response(JSON.stringify({
+                meta: { pages: 2, count: 1 },
+                data: {
+                    items: [{
+                        uid: 'series/三体-2024',
+                        title: '三体',
+                        cover: 'https://img.example/santi.jpg',
+                        year: '2024',
+                        category: '科幻',
+                        badge: '全30集',
+                        summary: '地球往事'
+                    }]
+                }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+            data: {
+                uid: 'series/三体-2024',
+                title: '三体',
+                episodes: [
+                    { label: '第01集', src: 'https://media.example/santi/01.m3u8' },
+                    { label: '第02集', src: 'https://media.example/santi/02.m3u8' }
+                ]
+            }
+        }), { headers: { 'content-type': 'application/json' } });
+    };
+
+    const env = {
+        UPSTREAMS_JSON: JSON.stringify({
+            custom1: {
+                name: '自定义JSON',
+                type: 'json-map',
+                searchUrl: 'https://custom.example/search?q={wd}&page={pg}',
+                detailUrl: 'https://custom.example/detail?id={id}',
+                listPath: 'data.items',
+                detailPath: 'data',
+                pagecountPath: 'meta.pages',
+                totalPath: 'meta.count',
+                fields: {
+                    id: 'uid',
+                    name: 'title',
+                    pic: 'cover',
+                    year: 'year',
+                    type: 'category',
+                    remarks: 'badge',
+                    content: 'summary',
+                    episodesPath: 'episodes',
+                    episodeName: 'label',
+                    episodeUrl: 'src'
+                }
+            }
+        })
+    };
+
+    const searchRes = await worker.fetch(new Request('https://adapter.example/s/custom1?ac=videolist&wd=三体'), env);
+    assert.equal(searchRes.status, 200);
+    const searchData = await searchRes.json();
+    assertLibreTvCompatible(searchData);
+    assert.equal(searchData.pagecount, 2);
+    const safeId = searchData.list[0].vod_id;
+    assert.ok(safeId.startsWith('b64_'));
+
+    const detailRes = await worker.fetch(new Request(`https://adapter.example/s/custom1?ac=videolist&ids=${safeId}`), env);
+    assert.equal(detailRes.status, 200);
+    const detailData = await detailRes.json();
+    assertLibreTvCompatible(detailData);
+    assert.ok(calledUrls[1].includes(encodeURIComponent('series/三体-2024')));
+    assert.equal(detailData.list[0].vod_play_url, '第01集$https://media.example/santi/01.m3u8#第02集$https://media.example/santi/02.m3u8');
+});
+
+test('aggregate merges XML and json-map sources and routes detail lookups', async () => {
+    globalThis.fetch = async (url) => {
+        const u = String(url);
+        if (u.startsWith('https://xml.example/')) {
+            return new Response(
+                `<list page="1" pagecount="1"><video><id>11</id><name>XML片</name><dl><dd flag="m3u8">正片$https://cdn1.example/a.m3u8</dd></dl></video></list>`,
+                { headers: { 'content-type': 'text/xml' } }
+            );
+        }
+        if (u.includes('/detail/')) {
+            return new Response(JSON.stringify({
+                item: {
+                    id: 'x/22',
+                    name: 'JSON片',
+                    eps: [{ n: 'HD', u: 'https://cdn2.example/b.m3u8' }]
+                }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        return new Response(JSON.stringify({
+            items: [{ id: 'x/22', name: 'JSON片' }]
+        }), { headers: { 'content-type': 'application/json' } });
+    };
+
+    const env = {
+        UPSTREAMS_JSON: JSON.stringify({
+            s_xml: { name: 'XML站', type: 'maccms-xml', url: 'https://xml.example/api' },
+            s_json: {
+                name: 'JSON站',
+                type: 'json-map',
+                searchUrl: 'https://json.example/s?q={wd}',
+                detailUrl: 'https://json.example/detail/{id}',
+                listPath: 'items',
+                detailPath: 'item',
+                fields: { id: 'id', name: 'name', episodesPath: 'eps', episodeName: 'n', episodeUrl: 'u' }
+            },
+            mix: { name: '聚合', type: 'aggregate', sources: ['s_xml', 's_json'] }
+        })
+    };
+
+    const searchRes = await worker.fetch(new Request('https://adapter.example/s/mix?ac=videolist&wd=片'), env);
+    assert.equal(searchRes.status, 200);
+    const searchData = await searchRes.json();
+    assertLibreTvCompatible(searchData);
+    assert.equal(searchData.list.length, 2);
+
+    const jsonEntry = searchData.list.find(i => i.vod_name === 'JSON片');
+    assert.ok(jsonEntry.vod_id.startsWith('agg_s_json__'));
+
+    const detailRes = await worker.fetch(new Request(`https://adapter.example/s/mix?ac=videolist&ids=${jsonEntry.vod_id}`), env);
+    assert.equal(detailRes.status, 200);
+    const detailData = await detailRes.json();
+    assertLibreTvCompatible(detailData);
+    assert.equal(detailData.list.length, 1);
+    assert.equal(detailData.list[0].vod_id, jsonEntry.vod_id);
+    assert.ok(detailData.list[0].vod_play_url.includes('https://cdn2.example/b.m3u8'));
+});
+
+test('/stream enforces HMAC signature, blocks SSRF, rewrites M3U8, and forwards Range', async () => {
+    const secret = 'my-stream-secret';
+    const env = {
+        STREAM_SECRET: secret,
+        PROXY_PLAY_URLS: 'true',
+        UPSTREAM_URL: 'https://up.example/api.php/provide/vod',
+        UPSTREAM_REFERER: 'https://ref.example/'
+    };
+
+    // 1. SSRF check helper
+    assert.equal(isBlockedTargetUrl('http://127.0.0.1/secret'), true);
+    assert.equal(isBlockedTargetUrl('http://169.254.169.254/latest/meta-data/'), true);
+    assert.equal(isBlockedTargetUrl('http://10.0.0.1/admin'), true);
+    assert.equal(isBlockedTargetUrl('http://192.168.1.1/router'), true);
+    assert.equal(isBlockedTargetUrl('http://[::1]/'), true);
+    assert.equal(isBlockedTargetUrl('file:///etc/passwd'), true);
+    assert.equal(isBlockedTargetUrl('https://cdn.example.com/video.m3u8'), false);
+
+    // 2. Forged / expired signatures return 403
+    const forged = await worker.fetch(
+        new Request(`https://adapter.example/stream?u=${encodeURIComponent('https://cdn.example/a.m3u8')}&src=default&exp=${Math.floor(Date.now() / 1000) + 600}&sig=${'0'.repeat(64)}`),
+        env
+    );
+    assert.equal(forged.status, 403);
+
+    const pastExp = Math.floor(Date.now() / 1000) - 60;
+    const pastSig = hmacHex(secret, `https://cdn.example/a.m3u8|default|${pastExp}`);
+    const expired = await worker.fetch(
+        new Request(`https://adapter.example/stream?u=${encodeURIComponent('https://cdn.example/a.m3u8')}&src=default&exp=${pastExp}&sig=${pastSig}`),
+        env
+    );
+    assert.equal(expired.status, 403);
+
+    // 3. Valid signature pointing to private IP is blocked with 403
+    const validExp = Math.floor(Date.now() / 1000) + 600;
+    const ssrfUrl = 'http://169.254.169.254/latest/meta-data/';
+    const ssrfSig = hmacHex(secret, `${ssrfUrl}|default|${validExp}`);
+    const ssrfRes = await worker.fetch(
+        new Request(`https://adapter.example/stream?u=${encodeURIComponent(ssrfUrl)}&src=default&exp=${validExp}&sig=${ssrfSig}`),
+        env
+    );
+    assert.equal(ssrfRes.status, 403);
+
+    // 4. M3U8 rewriting + Range forwarding + Referer injection
+    const seenRequests = [];
+    globalThis.fetch = async (url, init) => {
+        seenRequests.push({ url: String(url), headers: init?.headers });
+        if (String(url).endsWith('playlist.m3u8')) {
+            return new Response(
+                `#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-KEY:METHOD=AES-128,URI="enc.key"\n#EXTINF:5.0,\nseg1.ts\n`,
+                { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } }
+            );
+        }
+        return new Response('fake-ts-bytes', {
+            status: 206,
+            headers: {
+                'content-type': 'video/mp2t',
+                'content-range': 'bytes 0-12/13',
+                'accept-ranges': 'bytes'
+            }
+        });
+    };
+
+    const m3u8Url = 'https://cdn.example/live/playlist.m3u8';
+    const m3u8Sig = hmacHex(secret, `${m3u8Url}|default|${validExp}`);
+    const m3u8Res = await worker.fetch(
+        new Request(`https://adapter.example/stream?u=${encodeURIComponent(m3u8Url)}&src=default&exp=${validExp}&sig=${m3u8Sig}`),
+        env
+    );
+    assert.equal(m3u8Res.status, 200);
+    assert.equal(seenRequests[0].headers.get('Referer'), 'https://ref.example/');
+    const rewritten = await m3u8Res.text();
+    assert.ok(rewritten.includes('URI="https://adapter.example/stream?u=https%3A%2F%2Fcdn.example%2Flive%2Fenc.key'), rewritten);
+    assert.ok(rewritten.includes('https://adapter.example/stream?u=https%3A%2F%2Fcdn.example%2Flive%2Fseg1.ts'), rewritten);
+
+    // Follow rewritten segment URL with Range header
+    const segLine = rewritten.split('\n').find(l => l.startsWith('https://adapter.example/stream?'));
+    const segRes = await worker.fetch(new Request(segLine, { headers: { Range: 'bytes=0-12' } }), env);
+    assert.equal(segRes.status, 206);
+    assert.equal(segRes.headers.get('content-range'), 'bytes 0-12/13');
+    assert.equal(seenRequests[1].headers.get('Range'), 'bytes=0-12');
+});

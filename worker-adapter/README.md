@@ -1,0 +1,127 @@
+# LibreTV 通用 API 转换适配器（Cloudflare Worker）
+
+零依赖、单文件的 Cloudflare Worker 转换接口，用于把各种上游数据源统一转换为 LibreTV 原生支持的 **标准苹果 CMS v10 JSON** 格式，直接填入 LibreTV 的「设置 → 自定义API → +」即可使用。
+
+## 功能特性
+
+- **4 种适配器**：
+  1. `maccms-json`：标准苹果 CMS JSON 清洗、修复 `//` 协议头、移除 HTML 标签、**自动将可直播 `.m3u8` / `.mp4` 线路排在第一位**（LibreTV 仅读取 `playSources[0]`）。
+  2. `maccms-xml`：零依赖 CDATA 安全 XML 解析，自动解码 HTML/XML 实体并排序多 `<dd flag="...">` 线路。`type: "auto"` 可自动识别 XML/JSON。
+  3. `json-map`：自定义非标 JSON 字段映射（支持点路径如 `data.items`、GET/POST 模板、多种剧集结构）。
+  4. `aggregate`：多源并行聚合（`Promise.allSettled` 容错），自动给 `vod_id` 加安全前缀并在详情请求时准确路由回源站。
+- **LibreTV 协议 100% 兼容**：
+  - 自动将含 `/`、`:`、`.` 或中文的 `vod_id` 编解码为安全的 Base64URL（`b64_...`），严格满足 LibreTV `/^[\w-]+$/` 校验。
+  - 路由与可选令牌支持纯路径形式（`/t/<token>/api`、`/t/<token>/s/<sourceKey>`），避免拼接 `?ac=videolist` 时出现双问号冲突（同时也兼容误填双问号）。
+- **可选签名播放反代 `/stream`**：
+  - 当上游视频需要 `Referer` 或缺少 CORS 头时，开启 `PROXY_PLAY_URLS = "true"`（或单源 `proxyStream: true`）。
+  - 自动重写 M3U8 中的相对分片与 `#EXT-X-KEY` / `#EXT-X-MAP` 地址为带 HMAC-SHA256 过期签名的 `/stream` 地址，支持 `Range` 拖动进度条，内置 SSRF 私网拦截与重定向校验。
+- **边缘缓存**：基于 `caches.default` 缓存 API 响应（默认 300 秒，可设 `CACHE_TTL = "0"` 关闭或传 `&nocache=1` 跳过）。
+
+---
+
+## 部署方式
+
+### 方式一：Cloudflare 网页控制台直接粘贴（最简单）
+
+1. 登录 Cloudflare Dashboard → **Workers & Pages** → **Create** → **Create Worker**。
+2. 将 [src/worker.js](./src/worker.js) 全文粘贴覆盖默认代码并点击 **Deploy**。
+3. 进入 Worker 的 **Settings → Variables and Secrets** 添加环境变量（见下文）。
+
+### 方式二：Wrangler CLI 部署
+
+```bash
+cd worker-adapter
+npx wrangler deploy
+# 推荐用 secret 设置敏感令牌（勿明文写进 wrangler.toml）
+npx wrangler secret put AUTH_TOKEN
+npx wrangler secret put STREAM_SECRET
+```
+
+> **⚠️ 重要提示（Cloudflare Pages 调 Workers Error 1042）**
+> 如果你的 LibreTV 部署在 Cloudflare Pages 且与本 Worker 在**同一个 Cloudflare 账号**下，Pages Function 直接 `fetch()` 同账号的 `*.workers.dev` 地址可能触发 `Error 1042`。
+> 建议给本 Worker **绑定一个自定义域名**（如 `adapter.yourdomain.com`），再将该域名填入 LibreTV。
+
+---
+
+## 环境变量说明
+
+| 变量名 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `UPSTREAM_URL` | 单源必填 | - | 快速单源模式的上游地址，自动挂载到 `default` |
+| `UPSTREAM_TYPE` | 否 | `auto` | `auto` / `maccms-json` / `maccms-xml` |
+| `UPSTREAM_NAME` | 否 | `Default` | 单源显示名 |
+| `UPSTREAM_REFERER` | 否 | - | 请求上游及 `/stream` 代理时附带的 `Referer` |
+| `UPSTREAMS_JSON` | 多源/映射必填 | - | 多源配置 JSON 对象（详见下方示例） |
+| `AUTH_TOKEN` | 否 | - | 开启访问令牌校验（通过 `/t/<AUTH_TOKEN>/...` 或 `X-Adapter-Token` 请求头传入） |
+| `STREAM_SECRET` | 否 | 同 `AUTH_TOKEN` | `/stream` 代理 HMAC 签名密钥（建议单独配置固定随机串） |
+| `PROXY_PLAY_URLS` | 否 | `false` | 设为 `true` 时全局将播放地址转为签名 `/stream` 反代地址 |
+| `CACHE_TTL` | 否 | `300` | 边缘缓存秒数（`0`–`3600`） |
+| `TIMEOUT_MS` | 否 | `3800` | 上游请求超时毫秒数（建议 `< 4500`，适配 LibreTV 边缘搜索超时） |
+
+### `UPSTREAMS_JSON` 配置示例
+
+```json
+{
+  "xml1": {
+    "name": "XML源",
+    "type": "maccms-xml",
+    "url": "https://example.com/api.php/provide/vod/from/m3u8/at/xml/"
+  },
+  "custom1": {
+    "name": "非标JSON源",
+    "type": "json-map",
+    "searchUrl": "https://api.example.com/search?q={wd}&page={pg}",
+    "detailUrl": "https://api.example.com/detail/{id}",
+    "listPath": "data.items",
+    "detailPath": "data",
+    "pagecountPath": "meta.pages",
+    "totalPath": "meta.total",
+    "referer": "https://example.com/",
+    "proxyStream": true,
+    "fields": {
+      "id": "id",
+      "name": "title",
+      "sub": "alias",
+      "pic": "cover",
+      "year": "year",
+      "type": "category",
+      "remarks": "badge",
+      "area": "region",
+      "director": "director",
+      "actor": "cast",
+      "content": "summary",
+      "episodesPath": "episodes",
+      "episodeName": "label",
+      "episodeUrl": "src"
+    }
+  },
+  "mix": {
+    "name": "多源聚合",
+    "type": "aggregate",
+    "sources": ["xml1", "custom1"]
+  }
+}
+```
+
+---
+
+## 填入 LibreTV 的「自定义API → +」
+
+- **API 名称**：任意名称（如 `我的转换源`）
+- **API 地址**（不要带 `?` 参数，不要带末尾 `/`）：
+  - 未设 `AUTH_TOKEN`：
+    - 默认单源：`https://adapter.yourdomain.com/api`
+    - 指定多源：`https://adapter.yourdomain.com/s/mix`
+  - 已设 `AUTH_TOKEN`（推荐）：
+    - 默认单源：`https://adapter.yourdomain.com/t/你的令牌/api`
+    - 指定多源：`https://adapter.yourdomain.com/t/你的令牌/s/mix`
+- **detail 地址（可选）**：**务必留空！**（留空才会走标准 JSON 详情接口，否则 LibreTV 会按 HTML 网页抓取逻辑处理）
+
+---
+
+## 本地测试
+
+```bash
+cd worker-adapter
+npm test
+```
