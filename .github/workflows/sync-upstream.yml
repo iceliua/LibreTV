@@ -1,8 +1,9 @@
 name: Sync Upstream
 
 on:
-  schedule:
-    - cron: "0 3 * * *"
+  # 已暂停定时同步，避免覆盖本地性能与搜索优化；如需同步请手动触发
+  # schedule:
+  #   - cron: "0 3 * * *"
   workflow_dispatch:
 
 permissions:

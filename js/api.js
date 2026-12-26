@@ -1,3 +1,8 @@
+// 详情接口内存缓存与并发去重（5分钟有效）
+const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000;
+const apiDetailCache = new Map();
+const apiDetailInFlight = new Map();
+
 // 改进的API请求处理函数
 async function handleApiRequest(url) {
     const customApi = url.searchParams.get('customApi') || '';
@@ -95,105 +100,130 @@ async function handleApiRequest(url) {
                 throw new Error('无效的API来源');
             }
 
-            // 对于有detail参数的源，都使用特殊处理方式
-            if (sourceCode !== 'custom' && API_SITES[sourceCode].detail) {
-                return await handleSpecialSourceDetail(id, sourceCode);
+            // 内存缓存与在途请求合并，避免重复拉取详情
+            const detailCacheKey = `${sourceCode}::${id}::${customApi}::${customDetail}`;
+            const cachedDetail = apiDetailCache.get(detailCacheKey);
+            if (cachedDetail && (Date.now() - cachedDetail.timestamp) < DETAIL_CACHE_TTL_MS) {
+                return cachedDetail.body;
             }
-            
-            // 如果是自定义API，并且传递了detail参数，尝试特殊处理
-            // 优先 customDetail
-            if (sourceCode === 'custom' && customDetail) {
-                return await handleCustomApiSpecialDetail(id, customDetail);
+            if (apiDetailInFlight.has(detailCacheKey)) {
+                return await apiDetailInFlight.get(detailCacheKey);
             }
-            if (sourceCode === 'custom' && url.searchParams.get('useDetail') === 'true') {
-                return await handleCustomApiSpecialDetail(id, customApi);
-            }
-            
-            const detailUrl = customApi
-                ? `${customApi}${API_CONFIG.detail.path}${id}`
-                : `${API_SITES[sourceCode].api}${API_CONFIG.detail.path}${id}`;
-            
-            // 添加超时处理
-            const controller = new AbortController();
-            const timeoutId = setTimeout(() => controller.abort(), 10000);
-            
+
+            const detailTask = (async () => {
+                // 对于有detail参数的源，都使用特殊处理方式
+                if (sourceCode !== 'custom' && API_SITES[sourceCode].detail) {
+                    return await handleSpecialSourceDetail(id, sourceCode);
+                }
+
+                // 如果是自定义API，并且传递了detail参数，尝试特殊处理
+                // 优先 customDetail
+                if (sourceCode === 'custom' && customDetail) {
+                    return await handleCustomApiSpecialDetail(id, customDetail);
+                }
+                if (sourceCode === 'custom' && url.searchParams.get('useDetail') === 'true') {
+                    return await handleCustomApiSpecialDetail(id, customApi);
+                }
+
+                const detailUrl = customApi
+                    ? `${customApi}${API_CONFIG.detail.path}${id}`
+                    : `${API_SITES[sourceCode].api}${API_CONFIG.detail.path}${id}`;
+
+                // 添加超时处理
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 8000);
+
+                try {
+                    // 添加鉴权参数到代理URL
+                    const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ?
+                        await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(detailUrl)) :
+                        PROXY_URL + encodeURIComponent(detailUrl);
+
+                    const response = await fetch(proxiedUrl, {
+                        headers: API_CONFIG.detail.headers,
+                        signal: controller.signal
+                    });
+
+                    clearTimeout(timeoutId);
+
+                    if (!response.ok) {
+                        throw new Error(`详情请求失败: ${response.status}`);
+                    }
+
+                    // 解析JSON
+                    const data = await response.json();
+
+                    // 检查返回的数据是否有效
+                    if (!data || !data.list || !Array.isArray(data.list) || data.list.length === 0) {
+                        throw new Error('获取到的详情内容无效');
+                    }
+
+                    // 获取第一个匹配的视频详情
+                    const videoDetail = data.list[0];
+
+                    // 提取播放地址
+                    let episodes = [];
+
+                    if (videoDetail.vod_play_url) {
+                        // 分割不同播放源
+                        const playSources = videoDetail.vod_play_url.split('$$$');
+
+                        // 提取第一个播放源的集数（通常为主要源）
+                        if (playSources.length > 0) {
+                            const mainSource = playSources[0];
+                            const episodeList = mainSource.split('#');
+
+                            // 从每个集数中提取URL
+                            episodes = episodeList.map(ep => {
+                                const parts = ep.split('$');
+                                // 返回URL部分(通常是第二部分，如果有的话)
+                                return parts.length > 1 ? parts[1] : '';
+                            }).filter(url => url && (url.startsWith('http://') || url.startsWith('https://')));
+                        }
+                    }
+
+                    // 如果没有找到播放地址，尝试使用正则表达式查找m3u8链接
+                    if (episodes.length === 0 && videoDetail.vod_content) {
+                        const matches = videoDetail.vod_content.match(M3U8_PATTERN) || [];
+                        episodes = matches.map(link => link.replace(/^\$/, ''));
+                    }
+
+                    return JSON.stringify({
+                        code: 200,
+                        episodes: episodes,
+                        detailUrl: detailUrl,
+                        videoInfo: {
+                            title: videoDetail.vod_name,
+                            cover: videoDetail.vod_pic,
+                            desc: videoDetail.vod_content,
+                            type: videoDetail.type_name,
+                            year: videoDetail.vod_year,
+                            area: videoDetail.vod_area,
+                            director: videoDetail.vod_director,
+                            actor: videoDetail.vod_actor,
+                            remarks: videoDetail.vod_remarks,
+                            // 添加源信息
+                            source_name: sourceCode === 'custom' ? '自定义源' : API_SITES[sourceCode].name,
+                            source_code: sourceCode
+                        }
+                    });
+                } catch (fetchError) {
+                    clearTimeout(timeoutId);
+                    throw fetchError;
+                }
+            })();
+
+            apiDetailInFlight.set(detailCacheKey, detailTask);
             try {
-                // 添加鉴权参数到代理URL
-                const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ? 
-                    await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(detailUrl)) :
-                    PROXY_URL + encodeURIComponent(detailUrl);
-                    
-                const response = await fetch(proxiedUrl, {
-                    headers: API_CONFIG.detail.headers,
-                    signal: controller.signal
-                });
-                
-                clearTimeout(timeoutId);
-                
-                if (!response.ok) {
-                    throw new Error(`详情请求失败: ${response.status}`);
+                const body = await detailTask;
+                if (apiDetailCache.size > 100) {
+                    const oldestKey = apiDetailCache.keys().next().value;
+                    apiDetailCache.delete(oldestKey);
                 }
-                
-                // 解析JSON
-                const data = await response.json();
-                
-                // 检查返回的数据是否有效
-                if (!data || !data.list || !Array.isArray(data.list) || data.list.length === 0) {
-                    throw new Error('获取到的详情内容无效');
-                }
-                
-                // 获取第一个匹配的视频详情
-                const videoDetail = data.list[0];
-                
-                // 提取播放地址
-                let episodes = [];
-                
-                if (videoDetail.vod_play_url) {
-                    // 分割不同播放源
-                    const playSources = videoDetail.vod_play_url.split('$$$');
-                    
-                    // 提取第一个播放源的集数（通常为主要源）
-                    if (playSources.length > 0) {
-                        const mainSource = playSources[0];
-                        const episodeList = mainSource.split('#');
-                        
-                        // 从每个集数中提取URL
-                        episodes = episodeList.map(ep => {
-                            const parts = ep.split('$');
-                            // 返回URL部分(通常是第二部分，如果有的话)
-                            return parts.length > 1 ? parts[1] : '';
-                        }).filter(url => url && (url.startsWith('http://') || url.startsWith('https://')));
-                    }
-                }
-                
-                // 如果没有找到播放地址，尝试使用正则表达式查找m3u8链接
-                if (episodes.length === 0 && videoDetail.vod_content) {
-                    const matches = videoDetail.vod_content.match(M3U8_PATTERN) || [];
-                    episodes = matches.map(link => link.replace(/^\$/, ''));
-                }
-                
-                return JSON.stringify({
-                    code: 200,
-                    episodes: episodes,
-                    detailUrl: detailUrl,
-                    videoInfo: {
-                        title: videoDetail.vod_name,
-                        cover: videoDetail.vod_pic,
-                        desc: videoDetail.vod_content,
-                        type: videoDetail.type_name,
-                        year: videoDetail.vod_year,
-                        area: videoDetail.vod_area,
-                        director: videoDetail.vod_director,
-                        actor: videoDetail.vod_actor,
-                        remarks: videoDetail.vod_remarks,
-                        // 添加源信息
-                        source_name: sourceCode === 'custom' ? '自定义源' : API_SITES[sourceCode].name,
-                        source_code: sourceCode
-                    }
-                });
-            } catch (fetchError) {
-                clearTimeout(timeoutId);
-                throw fetchError;
+                apiDetailCache.set(detailCacheKey, { timestamp: Date.now(), body });
+                return body;
+            } finally {
+                apiDetailInFlight.delete(detailCacheKey);
             }
         }
 
@@ -578,7 +608,9 @@ async function handleMultipleCustomSearch(searchQuery, customApiUrls) {
     const originalFetch = window.fetch;
     
     window.fetch = async function(input, init) {
-        const requestUrl = typeof input === 'string' ? new URL(input, window.location.origin) : input.url;
+        const requestUrl = typeof input === 'string'
+            ? new URL(input, window.location.origin)
+            : new URL(input.url, window.location.origin);
         
         if (requestUrl.pathname.startsWith('/api/')) {
             if (window.isPasswordProtected && window.isPasswordVerified) {

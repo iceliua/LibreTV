@@ -171,8 +171,8 @@ function initializePageContent() {
     autoplayEnabled = localStorage.getItem('autoplayEnabled') !== 'false'; // 默认为true
     document.getElementById('autoplayToggle').checked = autoplayEnabled;
 
-    // 获取广告过滤设置
-    adFilteringEnabled = localStorage.getItem(PLAYER_CONFIG.adFilteringStorage) !== 'false'; // 默认为true
+    // 获取广告过滤设置（默认关闭以减少卡顿）
+    adFilteringEnabled = localStorage.getItem(PLAYER_CONFIG.adFilteringStorage) === 'true';
 
     // 监听自动连播开关变化
     document.getElementById('autoplayToggle').addEventListener('change', function (e) {
@@ -397,9 +397,9 @@ function showShortcutHint(text, direction) {
 }
 
 // 初始化播放器
-function initPlayer(videoUrl) {
+function initPlayer(videoUrl, hasTriedProxy = false) {
     if (!videoUrl) {
-        return
+        return;
     }
 
     // 销毁旧实例
@@ -407,6 +407,9 @@ function initPlayer(videoUrl) {
         art.destroy();
         art = null;
     }
+
+    const isProxiedUrl = videoUrl.startsWith(PROXY_URL) || videoUrl.includes('/proxy/');
+    let proxyFallbackTriggered = hasTriedProxy;
 
     // 配置HLS.js选项
     const hlsConfig = {
@@ -419,12 +422,12 @@ function initPlayer(videoUrl) {
         maxMaxBufferLength: 60,
         maxBufferSize: 30 * 1000 * 1000,
         maxBufferHole: 0.5,
-        fragLoadingMaxRetry: 6,
-        fragLoadingMaxRetryTimeout: 64000,
+        fragLoadingMaxRetry: 4,
+        fragLoadingMaxRetryTimeout: 32000,
         fragLoadingRetryDelay: 1000,
-        manifestLoadingMaxRetry: 3,
+        manifestLoadingMaxRetry: 2,
         manifestLoadingRetryDelay: 1000,
-        levelLoadingMaxRetry: 4,
+        levelLoadingMaxRetry: 3,
         levelLoadingRetryDelay: 1000,
         startLevel: -1,
         abrEwmaDefaultEstimate: 500000,
@@ -442,7 +445,7 @@ function initPlayer(videoUrl) {
         container: '#player',
         url: videoUrl,
         type: 'm3u8',
-        title: videoTitle,
+        title: currentVideoTitle,
         volume: 0.8,
         isLive: false,
         muted: false,
@@ -554,7 +557,26 @@ function initPlayer(videoUrl) {
                         // 尝试恢复错误
                         switch (data.type) {
                             case Hls.ErrorTypes.NETWORK_ERROR:
-                                hls.startLoad();
+                                if (!proxyFallbackTriggered && !isProxiedUrl && /^https?:\/\//i.test(url)) {
+                                    proxyFallbackTriggered = true;
+                                    const proxyBuilder = window.ProxyAuth?.addAuthToProxyUrl
+                                        ? window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(url))
+                                        : Promise.resolve(PROXY_URL + encodeURIComponent(url));
+                                    proxyBuilder.then(proxiedVideoUrl => {
+                                        console.warn('直连视频源失败，尝试通过内部代理播放...');
+                                        initPlayer(proxiedVideoUrl, true);
+                                    }).catch(() => {
+                                        if (!errorDisplayed) {
+                                            errorDisplayed = true;
+                                            showError('视频源加载失败（可能被跨域拦截或已失效）');
+                                        }
+                                    });
+                                } else if (errorCount <= 2) {
+                                    hls.startLoad();
+                                } else if (!errorDisplayed) {
+                                    errorDisplayed = true;
+                                    showError('视频源加载失败，请切换其他播放源');
+                                }
                                 break;
                             case Hls.ErrorTypes.MEDIA_ERROR:
                                 hls.recoverMediaError();
@@ -812,7 +834,18 @@ function showError(message) {
     const loadingEl = document.getElementById('player-loading');
     if (loadingEl) loadingEl.style.display = 'none';
     const errorEl = document.getElementById('error');
-    if (errorEl) errorEl.style.display = 'flex';
+    if (errorEl) {
+        errorEl.style.display = 'flex';
+        if (!document.getElementById('errorSwitchSourceBtn')) {
+            const btn = document.createElement('button');
+            btn.id = 'errorSwitchSourceBtn';
+            btn.type = 'button';
+            btn.textContent = '切换其他播放源';
+            btn.className = 'mt-3 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm rounded-lg transition-colors';
+            btn.onclick = () => showSwitchResourceModal();
+            errorEl.appendChild(btn);
+        }
+    }
     const errorMsgEl = document.getElementById('error-message');
     if (errorMsgEl) errorMsgEl.textContent = message;
 }
@@ -1507,14 +1540,9 @@ async function testVideoSourceSpeed(sourceKey, vodId) {
             apiParams = '&source=' + sourceKey;
         }
         
-        // 添加时间戳防止缓存
-        const timestamp = new Date().getTime();
-        const cacheBuster = `&_t=${timestamp}`;
-        
-        // 获取视频详情
-        const response = await fetch(`/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`, {
-            method: 'GET',
-            cache: 'no-cache'
+        // 获取视频详情（移除破坏缓存的时间戳）
+        const response = await fetch(`/api/detail?id=${encodeURIComponent(vodId)}${apiParams}`, {
+            method: 'GET'
         });
         
         if (!response.ok) {
@@ -1533,14 +1561,13 @@ async function testVideoSourceSpeed(sourceKey, vodId) {
             return { speed: -1, error: '链接无效' };
         }
         
-        // 测试视频链接响应时间
-        const videoTestStart = performance.now();
+        // 测试视频链接响应时间（超时缩短至3秒）
         try {
-            const videoResponse = await fetch(firstEpisodeUrl, {
+            await fetch(firstEpisodeUrl, {
                 method: 'HEAD',
                 mode: 'no-cors',
                 cache: 'no-cache',
-                signal: AbortSignal.timeout(5000) // 5秒超时
+                signal: AbortSignal.timeout(3000)
             });
             
             const videoTestEnd = performance.now();
@@ -1619,17 +1646,17 @@ async function showSwitchResourceModal() {
     });
     let allResults = {};
     await Promise.all(resourceOptions.map(async (opt) => {
-        let queryResult = await searchByAPIAndKeyWord(opt.key, currentVideoTitle);
+        let queryResult = await searchByAPIAndKeyWord(opt.key, currentVideoTitle, { maxPages: 1 });
         if (queryResult.length == 0) {
-            return 
+            return;
         }
-        // 优先取完全同名资源，否则默认取第一个
-        let result = queryResult[0]
+        // 优先取完全同名资源，否则取相关性最高的第一个
+        let result = queryResult[0];
         queryResult.forEach((res) => {
             if (res.vod_name == currentVideoTitle) {
                 result = res;
             }
-        })
+        });
         allResults[opt.key] = result;
     }));
 
@@ -1741,10 +1768,7 @@ async function switchToResource(sourceKey, vodId) {
             apiParams = '&source=' + sourceKey;
         }
         
-        // Add a timestamp to prevent caching
-        const timestamp = new Date().getTime();
-        const cacheBuster = `&_t=${timestamp}`;
-        const response = await fetch(`/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`);
+        const response = await fetch(`/api/detail?id=${encodeURIComponent(vodId)}${apiParams}`);
         
         const data = await response.json();
         
@@ -1756,24 +1780,24 @@ async function switchToResource(sourceKey, vodId) {
 
         // 获取当前播放的集数索引
         const currentIndex = currentEpisodeIndex;
-        
-        // 确定要播放的集数索引
         let targetIndex = 0;
         if (currentIndex < data.episodes.length) {
-            // 如果当前集数在新资源中存在，则使用相同集数
             targetIndex = currentIndex;
         }
-        
-        // 获取目标集数的URL
         const targetUrl = data.episodes[targetIndex];
-        
-        // 构建播放页面URL
-        const watchUrl = `player.html?id=${vodId}&source=${sourceKey}&url=${encodeURIComponent(targetUrl)}&index=${targetIndex}&title=${encodeURIComponent(currentVideoTitle)}`;
-        
-        // 保存当前状态到localStorage
+        const nextTitle = (data.videoInfo && data.videoInfo.title) || data.vod_name || currentVideoTitle || '未知视频';
+
+        // 就地切换播放源，无需整页刷新
+        window.isSwitchingVideo = true;
+        currentEpisodes = data.episodes;
+        currentEpisodeIndex = targetIndex;
+        currentVideoUrl = targetUrl;
+        currentVideoTitle = nextTitle;
+        videoHasEnded = false;
+
         try {
-            localStorage.setItem('currentVideoTitle', data.vod_name || '未知视频');
-            localStorage.setItem('currentEpisodes', JSON.stringify(data.episodes));
+            localStorage.setItem('currentVideoTitle', currentVideoTitle);
+            localStorage.setItem('currentEpisodes', JSON.stringify(currentEpisodes));
             localStorage.setItem('currentEpisodeIndex', targetIndex);
             localStorage.setItem('currentSourceCode', sourceKey);
             localStorage.setItem('lastPlayTime', Date.now());
@@ -1781,10 +1805,36 @@ async function switchToResource(sourceKey, vodId) {
             console.error('保存播放状态失败:', e);
         }
 
-        // 跳转到播放页面
-        window.location.href = watchUrl;
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.set('id', vodId);
+        nextUrl.searchParams.set('source', sourceKey);
+        nextUrl.searchParams.set('url', targetUrl);
+        nextUrl.searchParams.set('index', targetIndex);
+        nextUrl.searchParams.set('title', currentVideoTitle);
+        nextUrl.searchParams.delete('position');
+        window.history.replaceState({}, '', nextUrl.toString());
+
+        const titleEl = document.getElementById('videoTitle');
+        if (titleEl) titleEl.textContent = currentVideoTitle;
+        document.title = currentVideoTitle + ' - LibreTV播放器';
+
+        const errorEl = document.getElementById('error');
+        if (errorEl) errorEl.style.display = 'none';
+        const loadingEl = document.getElementById('player-loading');
+        if (loadingEl) {
+            loadingEl.style.display = 'flex';
+            loadingEl.innerHTML = `<div class="loading-spinner"></div><div>正在切换视频源...</div>`;
+        }
+
+        renderResourceInfoBar();
+        renderEpisodes();
+        updateEpisodeInfo();
+        updateButtonStates();
+        initPlayer(targetUrl);
+        setTimeout(() => { window.isSwitchingVideo = false; }, 500);
         
     } catch (error) {
+        window.isSwitchingVideo = false;
         console.error('切换资源失败:', error);
         showToast('切换资源失败，请稍后重试', 'error');
     } finally {
