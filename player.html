@@ -11,10 +11,10 @@
     <link rel="apple-touch-icon" href="image/logo-black.png">
     <link rel="manifest" href="manifest.json">
 
-    <link rel="stylesheet" href="css/tailwind.min.css?v=20261226v2">
-    <script src="js/version-check.js?v=20261226v2" defer></script>
-    <link rel="stylesheet" href="css/styles.css?v=20261226v2">
-    <link rel="stylesheet" href="css/player.css?v=20261226v2">
+    <link rel="stylesheet" href="css/tailwind.min.css?v=20261226v3">
+    <script src="js/version-check.js?v=20261226v3" defer></script>
+    <link rel="stylesheet" href="css/styles.css?v=20261226v3">
+    <link rel="stylesheet" href="css/player.css?v=20261226v3">
     
     <meta http-equiv="Cache-Control" content="no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -31,6 +31,7 @@
             </button>
         </div>
         <h2 id="videoTitle" class="text-xl font-semibold flex-1 text-center overflow-x-auto whitespace-nowrap truncate custom-title-scroll"></h2>
+        <a href="live.html" class="hidden sm:flex px-3 py-2 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors items-center text-sm whitespace-nowrap">📺 直播</a>
         <a href="#" id="goBack" onclick="goBack(event)" class="px-4 py-2 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors flex items-center min-w-0 home-btn">
             <svg class="w-5 h-5 mr-1" viewBox="0 0 24 24" fill="#ffffff" xmlns="http://www.w3.org/2000/svg">
                 <path d="M5.25 11h15a1.5 1.5 0 1 1 0 3H5.25a1.5 1.5 0 0 1 0-3z"/>
@@ -135,6 +136,16 @@
                 
                 <!-- 把各种功能按钮放在右侧 - 在小屏幕上各自占一行 -->
                 <div class="flex flex-wrap justify-end gap-2">
+                    <!-- 追剧收藏按钮 -->
+                    <button id="favoriteVideoBtn" onclick="toggleCurrentPlayerFavorite()" class="px-3 py-1 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors flex items-center gap-1 text-xs sm:text-sm flex-shrink-0">
+                        ☆ 追剧
+                    </button>
+
+                    <!-- 画面比例/填充模式按钮 -->
+                    <button id="aspectRatioBtn" onclick="cycleAspectRatio()" title="切换画面比例" class="px-3 py-1 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors flex items-center gap-1 text-xs sm:text-sm flex-shrink-0">
+                        比例: 默认
+                    </button>
+
                     <!-- 倒序排列按钮 -->
                     <button onclick="toggleEpisodeOrder()" class="px-3 py-1 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors flex items-center space-x-1 flex-shrink-0">
                         <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" id="orderIcon" viewBox="0 0 20 20" fill="currentColor">
@@ -165,6 +176,7 @@
 
         <!-- 集数网格 -->
         <div class="player-container">
+            <div id="episodeChunkTabs" class="flex flex-wrap gap-1.5 mb-2 hidden"></div>
             <div class="episode-grid" id="episodesGrid">
                 <div class="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2" id="episodesList">
                     <!-- 集数将在这里动态加载 -->
@@ -243,15 +255,16 @@
     <script src="libs/hls.min.js" crossorigin="anonymous"></script>
     <script src="libs/artplayer.min.js" crossorigin="anonymous"></script>
 
-    <script src="js/config.js?v=20261226v2"></script>
-    <script src="js/proxy-auth.js?v=20261226v2"></script>
-    <script src="js/customer_site.js?v=20261226v2"></script>
-    <script src="js/password.js?v=20261226v2"></script>
-    <script src="js/ui.js?v=20261226v2"></script>
-    <script src="js/api.js?v=20261226v2"></script>
-    <script src="js/search.js?v=20261226v2"></script>
-    <script src="js/cloud-sync.js?v=20261226v2"></script>
-    <script src="js/player.js?v=20261226v2"></script>
+    <script src="js/config.js?v=20261226v3"></script>
+    <script src="js/proxy-auth.js?v=20261226v3"></script>
+    <script src="js/customer_site.js?v=20261226v3"></script>
+    <script src="js/password.js?v=20261226v3"></script>
+    <script src="js/ui.js?v=20261226v3"></script>
+    <script src="js/api.js?v=20261226v3"></script>
+    <script src="js/search.js?v=20261226v3"></script>
+    <script src="js/cloud-sync.js?v=20261226v3"></script>
+    <script src="js/favorites.js?v=20261226v3"></script>
+    <script src="js/player.js?v=20261226v3"></script>
 
     <script>
         // 创建全局环境变量对象

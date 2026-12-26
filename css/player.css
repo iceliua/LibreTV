@@ -394,3 +394,19 @@ input:checked + .slider:before {
 #username {
     display: none !important;
 }
+
+/* 画面填充/比例模式 */
+#player.aspect-mode-cover video {
+    object-fit: cover !important;
+}
+
+#player.aspect-mode-16-9 video {
+    object-fit: fill !important;
+    aspect-ratio: 16 / 9 !important;
+}
+
+#player.aspect-mode-4-3 video {
+    object-fit: fill !important;
+    max-width: calc(60vh * 4 / 3) !important;
+    margin: 0 auto !important;
+}

@@ -115,6 +115,8 @@ function initDouban() {
 // 根据设置更新豆瓣区域的显示状态
 function updateDoubanVisibility() {
     const doubanArea = document.getElementById('doubanArea');
+    const heroArea = document.getElementById('heroBannerArea');
+    const quickCats = document.getElementById('homeQuickCategories');
     if (!doubanArea) return;
     
     const isEnabled = localStorage.getItem('doubanEnabled') === 'true';
@@ -124,14 +126,153 @@ function updateDoubanVisibility() {
     // 只有在启用且没有搜索结果显示时才显示豆瓣区域
     if (isEnabled && !isSearching) {
         doubanArea.classList.remove('hidden');
+        if (quickCats) quickCats.classList.remove('hidden');
+        if (heroArea && heroSlides.length > 0) heroArea.classList.remove('hidden');
         // 如果豆瓣结果为空，重新加载
         if (document.getElementById('douban-results').children.length === 0) {
             renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
         }
     } else {
         doubanArea.classList.add('hidden');
+        if (heroArea) heroArea.classList.add('hidden');
+        if (quickCats) quickCats.classList.add('hidden');
     }
 }
+
+// 精选横幅轮播与快捷分类跳转
+let heroSlides = [];
+let heroCurrentIndex = 0;
+let heroTimer = null;
+
+function escapeDoubanHtml(str) {
+    return String(str == null ? '' : str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+}
+
+function renderHeroBanner(subjects) {
+    const heroArea = document.getElementById('heroBannerArea');
+    const quickCats = document.getElementById('homeQuickCategories');
+    const resultsArea = document.getElementById('resultsArea');
+    const isSearching = resultsArea && !resultsArea.classList.contains('hidden');
+    if (!heroArea || isSearching || !Array.isArray(subjects) || subjects.length === 0) return;
+
+    heroSlides = subjects.slice(0, 5);
+    heroCurrentIndex = 0;
+    if (quickCats) quickCats.classList.remove('hidden');
+    updateHeroSlide();
+    heroArea.classList.remove('hidden');
+
+    if (heroTimer) clearInterval(heroTimer);
+    heroTimer = setInterval(() => {
+        if (heroSlides.length > 1 && !heroArea.classList.contains('hidden')) {
+            heroCurrentIndex = (heroCurrentIndex + 1) % heroSlides.length;
+            updateHeroSlide();
+        }
+    }, 6000);
+
+    heroArea.onmouseenter = () => { if (heroTimer) { clearInterval(heroTimer); heroTimer = null; } };
+    heroArea.onmouseleave = () => {
+        if (heroTimer) clearInterval(heroTimer);
+        heroTimer = setInterval(() => {
+            if (heroSlides.length > 1 && !heroArea.classList.contains('hidden')) {
+                heroCurrentIndex = (heroCurrentIndex + 1) % heroSlides.length;
+                updateHeroSlide();
+            }
+        }, 6000);
+    };
+}
+
+function updateHeroSlide() {
+    const heroArea = document.getElementById('heroBannerArea');
+    if (!heroArea || heroSlides.length === 0) return;
+    const item = heroSlides[heroCurrentIndex];
+    const title = escapeDoubanHtml(item.title || '');
+    const jsTitle = title.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    const rate = escapeDoubanHtml(item.rate || '热映');
+    const cover = item.cover ? (PROXY_URL + encodeURIComponent(item.cover)) : 'image/nomedia.png';
+    const typeLabel = doubanMovieTvCurrentSwitch === 'tv' ? '精选剧集' : '精选电影';
+
+    heroArea.innerHTML = `
+        <div class="relative rounded-2xl overflow-hidden border border-white/10 shadow-2xl h-52 sm:h-64 bg-[#0b1120]">
+            <div class="absolute inset-0 bg-cover bg-center scale-110 blur-xl opacity-45" style="background-image:url('${cover}');"></div>
+            <div class="absolute inset-0 bg-gradient-to-r from-[#080c14]/95 via-[#080c14]/70 to-[#080c14]/35"></div>
+            <div class="relative z-10 h-full flex items-center justify-between gap-4 px-5 sm:px-8">
+                <div class="flex-1 min-w-0">
+                    <div class="flex items-center gap-2 mb-2">
+                        <span class="text-[11px] px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-400/30">${typeLabel}</span>
+                        <span class="text-xs text-amber-400 font-semibold">★ ${rate}</span>
+                    </div>
+                    <h2 class="text-2xl sm:text-4xl font-bold text-white truncate mb-3 drop-shadow">${title}</h2>
+                    <div class="flex items-center gap-3">
+                        <button type="button" onclick="fillAndSearchWithDouban('${jsTitle}')"
+                                class="px-5 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-500 hover:from-cyan-400 hover:to-blue-400 text-white text-sm font-semibold shadow-lg transition-all">
+                            ▶ 立即找源观看
+                        </button>
+                        <button type="button" onclick="stepHeroSlide(-1)" class="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center text-sm" aria-label="上一部">‹</button>
+                        <button type="button" onclick="stepHeroSlide(1)" class="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center text-sm" aria-label="下一部">›</button>
+                    </div>
+                </div>
+                <img src="${cover}" alt="${title}" class="hidden sm:block h-44 sm:h-52 aspect-[2/3] object-cover rounded-xl shadow-2xl border border-white/15 flex-shrink-0"
+                     loading="lazy" onerror="this.onerror=null; this.src='image/nomedia.png';">
+            </div>
+            <div class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1.5">
+                ${heroSlides.map((_, idx) => `
+                    <button type="button" onclick="goHeroSlide(${idx})" class="h-1.5 rounded-full transition-all ${idx === heroCurrentIndex ? 'w-6 bg-cyan-400' : 'w-1.5 bg-white/35 hover:bg-white/60'}" aria-label="第${idx + 1}部"></button>
+                `).join('')}
+            </div>
+        </div>
+    `;
+}
+
+function stepHeroSlide(delta) {
+    if (heroSlides.length === 0) return;
+    heroCurrentIndex = (heroCurrentIndex + delta + heroSlides.length) % heroSlides.length;
+    updateHeroSlide();
+}
+
+function goHeroSlide(idx) {
+    if (idx < 0 || idx >= heroSlides.length) return;
+    heroCurrentIndex = idx;
+    updateHeroSlide();
+}
+
+function jumpToDoubanCategory(type, tag) {
+    if (type !== 'movie' && type !== 'tv') return;
+    doubanMovieTvCurrentSwitch = type;
+    doubanCurrentTag = tag || '热门';
+    doubanPageStart = 0;
+
+    const movieToggle = document.getElementById('douban-movie-toggle');
+    const tvToggle = document.getElementById('douban-tv-toggle');
+    if (movieToggle && tvToggle) {
+        if (type === 'movie') {
+            movieToggle.classList.add('bg-pink-600', 'text-white');
+            movieToggle.classList.remove('text-gray-300');
+            tvToggle.classList.remove('bg-pink-600', 'text-white');
+            tvToggle.classList.add('text-gray-300');
+        } else {
+            tvToggle.classList.add('bg-pink-600', 'text-white');
+            tvToggle.classList.remove('text-gray-300');
+            movieToggle.classList.remove('bg-pink-600', 'text-white');
+            movieToggle.classList.add('text-gray-300');
+        }
+    }
+
+    renderDoubanTags();
+    renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
+    const area = document.getElementById('doubanArea');
+    if (area) {
+        area.classList.remove('hidden');
+        area.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+}
+
+window.stepHeroSlide = stepHeroSlide;
+window.goHeroSlide = goHeroSlide;
+window.jumpToDoubanCategory = jumpToDoubanCategory;
 
 // 只填充搜索框，不执行搜索，让用户自主决定搜索时机
 function fillSearchInput(title) {
@@ -422,6 +563,9 @@ function renderRecommend(tag, pageLimit, pageStart) {
     fetchDoubanData(target)
         .then(data => {
             renderDoubanCards(data, container);
+            if (pageStart === 0 && Array.isArray(data?.subjects) && data.subjects.length > 0 && heroSlides.length === 0) {
+                renderHeroBanner(data.subjects);
+            }
         })
         .catch(error => {
             console.error("获取豆瓣数据失败：", error);

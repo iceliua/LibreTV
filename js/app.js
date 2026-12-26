@@ -1020,8 +1020,11 @@ function resetSearchArea() {
         footer.style.position = '';
     }
 
-    // 恢复继续观看与豆瓣推荐区域
+    // 恢复继续观看、追剧收藏与豆瓣推荐区域
     renderContinueWatching();
+    if (window.FavoritesManager && typeof window.FavoritesManager.renderHomeSection === 'function') {
+        window.FavoritesManager.renderHomeSection();
+    }
     if (typeof updateDoubanVisibility === 'function') {
         updateDoubanVisibility();
     }
@@ -1293,6 +1296,12 @@ async function search(extraAliases = []) {
     if (doubanArea) doubanArea.classList.add('hidden');
     const cwArea = document.getElementById('continueWatchingArea');
     if (cwArea) cwArea.classList.add('hidden');
+    const favArea = document.getElementById('favoritesArea');
+    if (favArea) favArea.classList.add('hidden');
+    const heroArea = document.getElementById('heroBannerArea');
+    if (heroArea) heroArea.classList.add('hidden');
+    const quickCats = document.getElementById('homeQuickCategories');
+    if (quickCats) quickCats.classList.add('hidden');
 
     if (progressEl) {
         progressEl.textContent = '边缘聚合搜索中...';
@@ -1655,6 +1664,7 @@ async function renderGroupDetailSource(srcIdx) {
         currentVideoTitle = displayTitle;
         saveGroupSourcesForPlayer(group, displayTitle);
 
+        const isFav = window.FavoritesManager ? window.FavoritesManager.isFavorited(displayTitle) : false;
         const tabsHtml = `
             <div class="flex flex-wrap items-center justify-between gap-2 mb-4 pb-3 border-b border-white/10">
                 <div class="flex flex-wrap gap-1.5">
@@ -1665,10 +1675,16 @@ async function renderGroupDetailSource(srcIdx) {
                         </button>
                     `).join('')}
                 </div>
-                <button type="button" onclick="smartPlayGroup()"
-                        class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-black shadow-md transition-all flex items-center gap-1 flex-shrink-0">
-                    ⚡ 智能选最快源播放
-                </button>
+                <div class="flex items-center gap-2 flex-shrink-0">
+                    <button type="button" id="modalFavoriteBtn" onclick="toggleModalFavorite('${src.source_code}', '${src.vod_id}')"
+                            class="px-3 py-1.5 rounded-lg text-xs font-medium border transition-all ${isFav ? 'bg-amber-500/20 border-amber-400/50 text-amber-300' : 'bg-white/10 border-white/15 text-gray-200 hover:bg-white/20'}">
+                        ${isFav ? '★ 已追剧' : '☆ 追剧'}
+                    </button>
+                    <button type="button" onclick="smartPlayGroup()"
+                            class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-black shadow-md transition-all flex items-center gap-1 flex-shrink-0">
+                        ⚡ 智能选最快源播放
+                    </button>
+                </div>
             </div>
         `;
 
@@ -1857,12 +1873,72 @@ function handlePlayerError() {
     showToast('视频播放加载失败，请尝试其他视频源', 'error');
 }
 
-// 辅助函数用于渲染剧集按钮（使用当前的排序状态）
+// 辅助函数：分块渲染剧集（超过 50 集自动显示分段标签）
+const MODAL_EP_CHUNK_SIZE = 50;
+let activeModalEpChunk = 0;
+
+function computeEpisodeChunks(total, chunkSize = 50) {
+    const chunks = [];
+    for (let start = 0; start < total; start += chunkSize) {
+        const end = Math.min(total, start + chunkSize);
+        chunks.push({ start, end, label: `${start + 1}-${end}` });
+    }
+    return chunks;
+}
+window.computeEpisodeChunks = computeEpisodeChunks;
+
+function toggleModalFavorite(sourceCode, vodId) {
+    if (!window.FavoritesManager || !activeDetailGroup) return;
+    const title = activeDetailGroup.title || currentVideoTitle;
+    const src = activeDetailGroup.sources.find(s => s.source_code === sourceCode) || activeDetailGroup.sources[0];
+    const added = window.FavoritesManager.toggle({
+        title,
+        pic: activeDetailGroup.pic || src?.vod_pic || '',
+        sourceCode: src?.source_code || sourceCode,
+        sourceName: src?.source_name || API_SITES[sourceCode]?.name || sourceCode,
+        vodId: src?.vod_id || vodId,
+        episodeCount: currentEpisodes.length
+    });
+    const btn = document.getElementById('modalFavoriteBtn');
+    if (btn) {
+        btn.textContent = added ? '★ 已追剧' : '☆ 追剧';
+        btn.className = `px-3 py-1.5 rounded-lg text-xs font-medium border transition-all ${added ? 'bg-amber-500/20 border-amber-400/50 text-amber-300' : 'bg-white/10 border-white/15 text-gray-200 hover:bg-white/20'}`;
+    }
+    showToast(added ? '已加入我的追剧' : '已取消追剧', 'info');
+}
+window.toggleModalFavorite = toggleModalFavorite;
+
 function renderEpisodes(vodName, sourceCode, vodId) {
-    const episodes = episodesReversed ? [...currentEpisodes].reverse() : currentEpisodes;
-    return episodes.map((episode, index) => {
-        // 根据倒序状态计算真实的剧集索引
-        const realIndex = episodesReversed ? currentEpisodes.length - 1 - index : index;
+    const total = currentEpisodes.length;
+    const useChunks = total > MODAL_EP_CHUNK_SIZE;
+    const chunks = useChunks ? computeEpisodeChunks(total, MODAL_EP_CHUNK_SIZE) : [];
+    if (activeModalEpChunk >= chunks.length) activeModalEpChunk = 0;
+
+    let sliceIndices = [];
+    if (episodesReversed) {
+        for (let i = total - 1; i >= 0; i--) sliceIndices.push(i);
+    } else {
+        for (let i = 0; i < total; i++) sliceIndices.push(i);
+    }
+
+    if (useChunks) {
+        const chunk = chunks[activeModalEpChunk];
+        sliceIndices = sliceIndices.slice(chunk.start, chunk.end);
+    }
+
+    const chunkTabs = useChunks ? `
+        <div class="col-span-full flex flex-wrap gap-1.5 mb-2">
+            ${chunks.map((c, idx) => `
+                <button type="button" onclick="activeModalEpChunk=${idx}; document.getElementById('episodesGrid').innerHTML=renderEpisodes('${vodName.replace(/'/g, "\\'")}', '${sourceCode}', '${vodId}');"
+                        class="px-2.5 py-1 rounded text-xs ${idx === activeModalEpChunk ? 'bg-cyan-500 text-black font-semibold' : 'bg-white/10 text-gray-300 hover:bg-white/20'}">
+                    ${c.label}
+                </button>
+            `).join('')}
+        </div>
+    ` : '';
+
+    const btns = sliceIndices.map(realIndex => {
+        const episode = currentEpisodes[realIndex];
         return `
             <button id="episode-${realIndex}" onclick="playVideo('${episode}','${vodName.replace(/"/g, '&quot;')}', '${sourceCode}', ${realIndex}, '${vodId}')" 
                     class="px-4 py-2 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors text-center episode-btn">
@@ -1870,6 +1946,8 @@ function renderEpisodes(vodName, sourceCode, vodId) {
             </button>
         `;
     }).join('');
+
+    return chunkTabs + btns;
 }
 
 // 复制视频链接到剪贴板

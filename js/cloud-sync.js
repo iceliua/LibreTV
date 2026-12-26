@@ -77,8 +77,14 @@
             }
         } catch {}
 
+        let favorites = [];
+        try {
+            const parsed = JSON.parse(localStorage.getItem('watchFavorites') || '[]');
+            if (Array.isArray(parsed)) favorites = parsed.slice(0, 120);
+        } catch {}
+
         const clearedHistoryAt = Number(localStorage.getItem(CLEARED_AT_KEY) || '0') || 0;
-        return { history, searchHistory, settings: { skipSettings }, clearedHistoryAt };
+        return { history, searchHistory, settings: { skipSettings, favorites }, clearedHistoryAt };
     }
 
     function getHistoryKey(item) {
@@ -162,8 +168,34 @@
             }
         }
 
+        // 4. 合并追剧收藏（按 updatedAt 取新，保留 deleted 标记实现多端删除同步）
+        const remoteFavs = (remote.settings && Array.isArray(remote.settings.favorites))
+            ? remote.settings.favorites
+            : [];
+        const favMap = new Map();
+        for (const it of remoteFavs) {
+            if (it && it.id) favMap.set(it.id, it);
+        }
+        for (const it of (local.settings.favorites || [])) {
+            if (!it || !it.id) continue;
+            const r = favMap.get(it.id);
+            if (!r || (Number(it.updatedAt) || 0) > (Number(r.updatedAt) || 0)) {
+                favMap.set(it.id, it);
+                localHasExtra = true;
+            }
+        }
+        if (favMap.size > 0) {
+            const mergedFavs = Array.from(favMap.values())
+                .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+                .slice(0, 120);
+            localStorage.setItem('watchFavorites', JSON.stringify(mergedFavs));
+        }
+
         // 刷新页面 UI
         if (typeof renderContinueWatching === 'function') renderContinueWatching();
+        if (window.FavoritesManager && typeof window.FavoritesManager.renderHomeSection === 'function') {
+            window.FavoritesManager.renderHomeSection();
+        }
         if (typeof loadViewingHistory === 'function') loadViewingHistory();
         if (typeof renderSearchHistory === 'function') renderSearchHistory();
 

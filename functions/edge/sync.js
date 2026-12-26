@@ -90,6 +90,27 @@ function mergeSearchHistory(existingArr, incomingArr) {
     return merged.slice(0, MAX_SEARCH_ITEMS);
 }
 
+function mergeFavorites(existingArr, incomingArr) {
+    const map = new Map();
+    const ingest = (list) => {
+        if (!Array.isArray(list)) return;
+        for (const it of list) {
+            if (!it || typeof it !== 'object' || !it.id) continue;
+            const prev = map.get(it.id);
+            const ts = Number(it.updatedAt) || 0;
+            const prevTs = prev ? (Number(prev.updatedAt) || 0) : -1;
+            if (!prev || ts >= prevTs) {
+                map.set(it.id, it);
+            }
+        }
+    };
+    ingest(existingArr);
+    ingest(incomingArr);
+    return Array.from(map.values())
+        .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0))
+        .slice(0, 120);
+}
+
 function mergeSettings(existingObj, incomingObj) {
     const base = (existingObj && typeof existingObj === 'object' && !Array.isArray(existingObj)) ? existingObj : {};
     const inc = (incomingObj && typeof incomingObj === 'object' && !Array.isArray(incomingObj)) ? incomingObj : {};
@@ -101,7 +122,8 @@ function mergeSettings(existingObj, incomingObj) {
         skipSettings: {
             ...baseSkip,
             ...incSkip
-        }
+        },
+        favorites: mergeFavorites(base.favorites, inc.favorites)
     };
 }
 

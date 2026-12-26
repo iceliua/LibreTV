@@ -1075,13 +1075,65 @@ function showError(message) {
     if (errorMsgEl) errorMsgEl.textContent = message;
 }
 
-// 更新集数信息
+// 更新集数信息 + 同步收藏按钮状态
+function updateFavoriteButtonUI() {
+    const btn = document.getElementById('favoriteVideoBtn');
+    if (!btn || !window.FavoritesManager) return;
+    const fav = window.FavoritesManager.isFavorited(currentVideoTitle);
+    btn.textContent = fav ? '★ 已追剧' : '☆ 追剧';
+    btn.className = `px-3 py-1 rounded-lg transition-colors flex items-center gap-1 text-xs sm:text-sm flex-shrink-0 border ${fav ? 'bg-amber-500/20 border-amber-400/50 text-amber-300' : 'bg-[#222] hover:bg-[#333] border-[#333] text-white'}`;
+}
+
+function toggleCurrentPlayerFavorite() {
+    if (!window.FavoritesManager) return;
+    const urlParams = new URLSearchParams(window.location.search);
+    const sourceCode = urlParams.get('source') || '';
+    const vodId = urlParams.get('id') || '';
+    const added = window.FavoritesManager.toggle({
+        title: currentVideoTitle,
+        pic: (currentGroupSources[0] && currentGroupSources[0].vod_pic) || '',
+        sourceCode,
+        sourceName: API_SITES[sourceCode]?.name || sourceCode,
+        vodId,
+        episodeCount: currentEpisodes.length
+    });
+    updateFavoriteButtonUI();
+    if (typeof showToast === 'function') {
+        showToast(added ? '已加入我的追剧' : '已取消追剧', 'info');
+    }
+}
+window.toggleCurrentPlayerFavorite = toggleCurrentPlayerFavorite;
+
+// 画面比例 / 填充模式切换
+const ASPECT_MODES = [
+    { key: 'default', label: '默认', cls: '' },
+    { key: 'cover', label: '铺满', cls: 'aspect-mode-cover' },
+    { key: '16-9', label: '16:9', cls: 'aspect-mode-16-9' },
+    { key: '4-3', label: '4:3', cls: 'aspect-mode-4-3' }
+];
+let currentAspectIndex = 0;
+
+function cycleAspectRatio() {
+    currentAspectIndex = (currentAspectIndex + 1) % ASPECT_MODES.length;
+    const mode = ASPECT_MODES[currentAspectIndex];
+    const playerEl = document.getElementById('player');
+    if (playerEl) {
+        ASPECT_MODES.forEach(m => { if (m.cls) playerEl.classList.remove(m.cls); });
+        if (mode.cls) playerEl.classList.add(mode.cls);
+    }
+    const btn = document.getElementById('aspectRatioBtn');
+    if (btn) btn.textContent = `比例: ${mode.label}`;
+    showShortcutHint(`画面: ${mode.label}`, 'fullscreen');
+}
+window.cycleAspectRatio = cycleAspectRatio;
+
 function updateEpisodeInfo() {
     if (currentEpisodes.length > 0) {
         document.getElementById('episodeInfo').textContent = `第 ${currentEpisodeIndex + 1}/${currentEpisodes.length} 集`;
     } else {
         document.getElementById('episodeInfo').textContent = '无集数信息';
     }
+    updateFavoriteButtonUI();
 }
 
 // 更新按钮状态
@@ -1112,24 +1164,62 @@ function updateButtonStates() {
     }
 }
 
-// 渲染集数按钮
-function renderEpisodes() {
+// 渲染集数按钮（超过 50 集自动分段，默认高亮当前集所在分段）
+const PLAYER_EP_CHUNK_SIZE = 50;
+let activePlayerChunk = -1;
+
+function renderEpisodes(forceChunk = null) {
     const episodesList = document.getElementById('episodesList');
+    const chunkTabsEl = document.getElementById('episodeChunkTabs');
     if (!episodesList) return;
 
     if (!currentEpisodes || currentEpisodes.length === 0) {
         episodesList.innerHTML = '<div class="col-span-full text-center text-gray-400 py-8">没有可用的集数</div>';
+        if (chunkTabsEl) chunkTabsEl.classList.add('hidden');
         return;
     }
 
-    const episodes = episodesReversed ? [...currentEpisodes].reverse() : currentEpisodes;
+    const total = currentEpisodes.length;
+    const allIndices = [];
+    if (episodesReversed) {
+        for (let i = total - 1; i >= 0; i--) allIndices.push(i);
+    } else {
+        for (let i = 0; i < total; i++) allIndices.push(i);
+    }
+
+    let displayIndices = allIndices;
+    if (total > PLAYER_EP_CHUNK_SIZE) {
+        const chunkCount = Math.ceil(total / PLAYER_EP_CHUNK_SIZE);
+        if (forceChunk !== null && forceChunk >= 0 && forceChunk < chunkCount) {
+            activePlayerChunk = forceChunk;
+        } else if (activePlayerChunk < 0 || activePlayerChunk >= chunkCount) {
+            const posOfCurrent = allIndices.indexOf(currentEpisodeIndex);
+            activePlayerChunk = posOfCurrent >= 0 ? Math.floor(posOfCurrent / PLAYER_EP_CHUNK_SIZE) : 0;
+        }
+        const start = activePlayerChunk * PLAYER_EP_CHUNK_SIZE;
+        const end = Math.min(total, start + PLAYER_EP_CHUNK_SIZE);
+        displayIndices = allIndices.slice(start, end);
+
+        if (chunkTabsEl) {
+            let tabsHtml = '';
+            for (let c = 0; c < chunkCount; c++) {
+                const s = c * PLAYER_EP_CHUNK_SIZE;
+                const e = Math.min(total, s + PLAYER_EP_CHUNK_SIZE);
+                const label = episodesReversed ? `${total - s}-${total - e + 1}` : `${s + 1}-${e}`;
+                tabsHtml += `<button type="button" onclick="renderEpisodes(${c})" class="px-2.5 py-1 rounded-lg text-xs transition-colors ${c === activePlayerChunk ? 'bg-cyan-500 text-black font-semibold' : 'bg-white/10 text-gray-300 hover:bg-white/20'}">${label}</button>`;
+            }
+            chunkTabsEl.innerHTML = tabsHtml;
+            chunkTabsEl.classList.remove('hidden');
+        }
+    } else if (chunkTabsEl) {
+        chunkTabsEl.classList.add('hidden');
+        chunkTabsEl.innerHTML = '';
+        activePlayerChunk = -1;
+    }
+
     let html = '';
-
-    episodes.forEach((episode, index) => {
-        // 根据倒序状态计算真实的剧集索引
-        const realIndex = episodesReversed ? currentEpisodes.length - 1 - index : index;
+    displayIndices.forEach(realIndex => {
         const isActive = realIndex === currentEpisodeIndex;
-
         html += `
             <button id="episode-${realIndex}" 
                     onclick="playEpisode(${realIndex})" 
@@ -1534,7 +1624,7 @@ function saveCurrentProgress() {
     }
 }
 
-// 设置移动端长按三倍速播放功能
+// 设置移动端手势控制（长按三倍速 + 左右滑进度 + 右半上下滑音量 + 左半上下滑亮度）
 function setupLongPressSpeedControl() {
     if (!art || !art.video) return;
 
@@ -1542,18 +1632,21 @@ function setupLongPressSpeedControl() {
     let longPressTimer = null;
     let originalPlaybackRate = 1.0;
     let isLongPress = false;
+    let touchStartX = 0;
+    let touchStartY = 0;
+    let gestureMode = null; // 'seek' | 'volume' | 'brightness'
+    let startVolume = 0.8;
+    let startBrightness = 1.0;
+    let startSeekTime = 0;
+    let pendingSeekTime = null;
+    let currentBrightness = 1.0;
 
-    // 显示快速提示
     function showSpeedHint(speed) {
         showShortcutHint(`${speed}倍速`, 'right');
     }
 
-    // 禁用右键
     playerElement.oncontextmenu = () => {
-        // 检测是否为移动设备
         const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-
-        // 只在移动设备上禁用右键
         if (isMobile) {
             const dplayerMenu = document.querySelector(".dplayer-menu");
             const dplayerMask = document.querySelector(".dplayer-mask");
@@ -1561,79 +1654,112 @@ function setupLongPressSpeedControl() {
             if (dplayerMask) dplayerMask.style.display = "none";
             return false;
         }
-        return true; // 在桌面设备上允许右键菜单
+        return true;
     };
 
-    // 触摸开始事件
     playerElement.addEventListener('touchstart', function (e) {
-        // 检查视频是否正在播放，如果没有播放则不触发长按功能
-        if (art.video.paused) {
-            return; // 视频暂停时不触发长按功能
+        if (!e.touches || e.touches.length !== 1) return;
+        const touch = e.touches[0];
+        touchStartX = touch.clientX;
+        touchStartY = touch.clientY;
+        gestureMode = null;
+        pendingSeekTime = null;
+        startVolume = art.volume;
+        startBrightness = currentBrightness;
+        startSeekTime = art.video.currentTime || 0;
+
+        if (!art.video.paused) {
+            originalPlaybackRate = art.video.playbackRate;
+            longPressTimer = setTimeout(() => {
+                if (gestureMode || art.video.paused) {
+                    clearTimeout(longPressTimer);
+                    longPressTimer = null;
+                    return;
+                }
+                art.video.playbackRate = 3.0;
+                isLongPress = true;
+                showSpeedHint(3.0);
+            }, 500);
+        }
+    }, { passive: true });
+
+    playerElement.addEventListener('touchmove', function (e) {
+        if (!e.touches || e.touches.length !== 1) return;
+        const touch = e.touches[0];
+        const dx = touch.clientX - touchStartX;
+        const dy = touch.clientY - touchStartY;
+
+        if (isLongPress) {
+            e.preventDefault();
+            return;
         }
 
-        // 保存原始播放速度
-        originalPlaybackRate = art.video.playbackRate;
-
-        // 设置长按计时器
-        longPressTimer = setTimeout(() => {
-            // 再次检查视频是否仍在播放
-            if (art.video.paused) {
-                clearTimeout(longPressTimer);
-                longPressTimer = null;
-                return;
-            }
-
-            // 长按超过500ms，设置为3倍速
-            art.video.playbackRate = 3.0;
-            isLongPress = true;
-            showSpeedHint(3.0);
-
-            // 只在确认为长按时阻止默认行为
-            e.preventDefault();
-        }, 500);
-    }, { passive: false });
-
-    // 触摸结束事件
-    playerElement.addEventListener('touchend', function (e) {
-        // 清除长按计时器
-        if (longPressTimer) {
+        // 一旦手指滑动 > 10px，取消 3 倍速长按定时器
+        if ((Math.abs(dx) > 10 || Math.abs(dy) > 10) && longPressTimer) {
             clearTimeout(longPressTimer);
             longPressTimer = null;
         }
 
-        // 如果是长按状态，恢复原始播放速度
+        if (!gestureMode) {
+            if (Math.abs(dx) > 24 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+                gestureMode = 'seek';
+            } else if (Math.abs(dy) > 24 && Math.abs(dy) > Math.abs(dx) * 1.2) {
+                const rect = playerElement.getBoundingClientRect();
+                gestureMode = (touchStartX - rect.left) > (rect.width / 2) ? 'volume' : 'brightness';
+            } else {
+                return;
+            }
+        }
+
+        e.preventDefault();
+        if (gestureMode === 'seek' && art.video.duration > 0) {
+            const deltaSec = (dx / Math.max(playerElement.clientWidth, 1)) * 120;
+            pendingSeekTime = Math.max(0, Math.min(art.video.duration - 1, startSeekTime + deltaSec));
+            const diffStr = deltaSec >= 0 ? `+${Math.round(deltaSec)}s` : `${Math.round(deltaSec)}s`;
+            showShortcutHint(`${formatTime(pendingSeekTime)} (${diffStr})`, deltaSec >= 0 ? 'right' : 'left');
+        } else if (gestureMode === 'volume') {
+            const nextVol = Math.max(0, Math.min(1, startVolume - (dy / 180)));
+            art.volume = nextVol;
+            showShortcutHint(`音量 ${Math.round(nextVol * 100)}%`, dy < 0 ? 'up' : 'down');
+        } else if (gestureMode === 'brightness') {
+            const nextBri = Math.max(0.4, Math.min(1.0, startBrightness - (dy / 220)));
+            currentBrightness = nextBri;
+            art.video.style.filter = `brightness(${nextBri.toFixed(2)})`;
+            showShortcutHint(`亮度 ${Math.round(nextBri * 100)}%`, dy < 0 ? 'up' : 'down');
+        }
+    }, { passive: false });
+
+    playerElement.addEventListener('touchend', function (e) {
+        if (longPressTimer) {
+            clearTimeout(longPressTimer);
+            longPressTimer = null;
+        }
         if (isLongPress) {
             art.video.playbackRate = originalPlaybackRate;
             isLongPress = false;
             showSpeedHint(originalPlaybackRate);
-
-            // 阻止长按后的点击事件
             e.preventDefault();
+            return;
         }
-        // 如果不是长按，则允许正常的点击事件（暂停/播放）
+        if (gestureMode === 'seek' && pendingSeekTime !== null) {
+            art.seek(pendingSeekTime);
+            pendingSeekTime = null;
+        }
+        gestureMode = null;
     });
 
-    // 触摸取消事件
     playerElement.addEventListener('touchcancel', function () {
-        // 清除长按计时器
         if (longPressTimer) {
             clearTimeout(longPressTimer);
             longPressTimer = null;
         }
-
-        // 如果是长按状态，恢复原始播放速度
         if (isLongPress) {
             art.video.playbackRate = originalPlaybackRate;
             isLongPress = false;
         }
+        gestureMode = null;
+        pendingSeekTime = null;
     });
-
-    // 触摸移动事件 - 防止在长按时触发页面滚动
-    playerElement.addEventListener('touchmove', function (e) {
-        if (isLongPress) {
-            e.preventDefault();
-        }
-    }, { passive: false });
 
     // 视频暂停时取消长按状态
     art.video.addEventListener('pause', function () {

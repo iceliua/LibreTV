@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>电视直播 - LibreTV</title>
+    <link rel="icon" href="image/logo.png">
+    <link rel="apple-touch-icon" href="image/logo-black.png">
+    <link rel="manifest" href="manifest.json">
+    <link rel="stylesheet" href="css/tailwind.min.css?v=20261226v3">
+    <link rel="stylesheet" href="css/styles.css?v=20261226v3">
+    <link rel="stylesheet" href="css/player.css?v=20261226v3">
+</head>
+<body class="page-bg text-white min-h-screen flex flex-col" style="padding-top:0;">
+    <!-- 顶部毛玻璃导航栏 -->
+    <nav class="sticky top-0 z-30 w-full backdrop-blur-md bg-[#0b1120]/85 border-b border-white/10">
+        <div class="max-w-7xl mx-auto px-4 h-14 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-4 min-w-0">
+                <a href="/" class="flex items-center gap-2 flex-shrink-0">
+                    <svg class="w-6 h-6 text-cyan-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"></path>
+                    </svg>
+                    <span class="text-lg font-bold gradient-text">LibreTV</span>
+                </a>
+                <div class="flex items-center gap-1.5">
+                    <a href="/" class="px-3 py-1.5 rounded-lg text-xs sm:text-sm text-gray-300 hover:text-white hover:bg-white/10 transition-colors whitespace-nowrap">🎬 点播首页</a>
+                    <a href="live.html" class="px-3 py-1.5 rounded-lg text-xs sm:text-sm bg-cyan-500/20 text-cyan-300 border border-cyan-400/30 font-medium whitespace-nowrap">📺 电视直播</a>
+                </div>
+            </div>
+            <button id="liveImportBtn" type="button"
+                    class="px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-500 hover:from-cyan-400 hover:to-blue-400 text-white text-xs font-semibold shadow-sm transition-all whitespace-nowrap flex-shrink-0">
+                导入 M3U 源
+            </button>
+        </div>
+    </nav>
+
+    <!-- 密码验证弹窗 -->
+    <div id="passwordModal" class="fixed inset-0 bg-black/95 hidden items-center justify-center z-[65]">
+        <div class="bg-[#111] p-8 rounded-lg w-11/12 max-w-md border border-[#333] max-h-[90vh] flex flex-col">
+            <div class="flex justify-between items-center mb-6 flex-none">
+                <h2 class="text-2xl font-bold gradient-text">访问验证</h2>
+            </div>
+            <div class="mb-6">
+                <p class="text-gray-300 mb-4">请输入密码继续访问</p>
+                <form id="passwordForm" onsubmit="handlePasswordSubmit(); return false;">
+                    <input type="text" name="username" id="username" autocomplete="username" style="display:none" tabindex="-1" aria-hidden="true">
+                    <input type="password" id="passwordInput" class="w-full bg-[#111] border border-[#333] text-white px-4 py-3 rounded-lg focus:outline-none focus:border-white transition-colors" placeholder="密码..." autocomplete="new-password">
+                    <button id="passwordSubmitBtn" type="submit" class="mt-4 w-full bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded">提交</button>
+                    <button id="passwordCancelBtn" type="button" onclick="hidePasswordModal()" class="mt-2 w-full bg-gray-700 hover:bg-gray-600 text-white px-4 py-2 rounded hidden">取消</button>
+                </form>
+                <p id="passwordError" class="text-red-500 mt-2 hidden">密码错误，请重试</p>
+            </div>
+        </div>
+    </div>
+
+    <!-- 主体两栏布局 -->
+    <main class="flex-1 max-w-7xl w-full mx-auto px-4 py-5 grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <!-- 左侧播放器 -->
+        <section class="lg:col-span-8 flex flex-col gap-3">
+            <div class="relative rounded-2xl overflow-hidden border border-white/10 bg-black shadow-2xl aspect-video">
+                <div id="livePlayer" class="w-full h-full"></div>
+                <div id="liveLoading" class="absolute inset-0 bg-black/75 flex flex-col items-center justify-center z-20" style="display:none;">
+                    <div class="loading-spinner"></div>
+                    <div class="text-sm text-gray-200">正在连接直播流...</div>
+                </div>
+                <div id="liveError" class="absolute inset-0 bg-black/85 flex flex-col items-center justify-center z-20 text-center p-4" style="display:none;">
+                    <div class="text-4xl mb-2">📡</div>
+                    <div class="text-base font-medium text-white mb-1">当前频道加载失败</div>
+                    <div class="text-xs text-gray-400">可点击下方切换下一个频道，或导入其他 M3U 直播源</div>
+                </div>
+            </div>
+
+            <!-- 当前频道控制栏 -->
+            <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-3 rounded-xl bg-[#0f172a]/90 border border-white/10">
+                <div class="min-w-0">
+                    <div class="flex items-center gap-2">
+                        <span class="w-2 h-2 rounded-full bg-red-500 animate-pulse flex-shrink-0"></span>
+                        <h1 id="liveCurrentName" class="text-base font-bold text-white truncate">加载中...</h1>
+                    </div>
+                    <p id="liveCurrentGroup" class="text-xs text-gray-400 mt-0.5 truncate"></p>
+                </div>
+                <div class="flex items-center gap-2 flex-shrink-0">
+                    <button id="liveFavCurrentBtn" type="button" class="px-3 py-1.5 rounded-lg text-xs font-medium border bg-white/5 border-white/15 text-gray-200 hover:bg-white/15">☆ 收藏</button>
+                    <button id="livePrevBtn" type="button" class="px-3 py-1.5 rounded-lg text-xs bg-white/10 hover:bg-white/20 text-white">↑ 上一台</button>
+                    <button id="liveNextBtn" type="button" class="px-3 py-1.5 rounded-lg text-xs bg-white/10 hover:bg-white/20 text-white">↓ 下一台</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- 右侧频道列表 -->
+        <aside class="lg:col-span-4 flex flex-col rounded-2xl bg-[#0f172a]/85 border border-white/10 p-3 max-h-[75vh]">
+            <div class="flex items-center justify-between mb-2">
+                <span class="text-sm font-bold text-white">频道列表</span>
+                <span id="liveChannelCount" class="text-xs text-gray-400">0 个频道</span>
+            </div>
+            <input id="liveSearchInput" type="text" placeholder="搜索频道名称或分组..."
+                   class="w-full bg-black/40 border border-white/15 text-white px-3 py-2 rounded-xl text-xs mb-2.5 focus:outline-none focus:border-cyan-400">
+            <div id="liveGroupTabs" class="flex gap-1.5 overflow-x-auto pb-2 mb-2"></div>
+            <div id="liveChannelList" class="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1"></div>
+        </aside>
+    </main>
+
+    <!-- 提示框 -->
+    <div id="toast" class="fixed top-4 left-1/2 -translate-x-1/2 bg-red-500 text-white px-6 py-3 rounded-lg shadow-lg transform transition-all duration-300 opacity-0 -translate-y-full z-50">
+        <p id="toastMessage"></p>
+    </div>
+
+    <script src="libs/sha256.min.js"></script>
+    <script>window._jsSha256 = window.sha256;</script>
+    <script src="libs/hls.min.js" crossorigin="anonymous"></script>
+    <script src="libs/artplayer.min.js" crossorigin="anonymous"></script>
+
+    <script src="js/config.js?v=20261226v3"></script>
+    <script src="js/proxy-auth.js?v=20261226v3"></script>
+    <script src="js/password.js?v=20261226v3"></script>
+    <script src="js/ui.js?v=20261226v3"></script>
+    <script src="js/live.js?v=20261226v3"></script>
+
+    <script>
+        window.__ENV__ = window.__ENV__ || {};
+        window.__ENV__.PASSWORD = "{{PASSWORD}}";
+        window.__ENV__.ADMINPASSWORD = "{{ADMINPASSWORD}}";
+    </script>
+    <script src="js/version-check.js?v=20261226v3" defer></script>
+</body>
+</html>
