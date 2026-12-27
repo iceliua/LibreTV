@@ -25,8 +25,11 @@ async function handleApiRequest(url) {
                 throw new Error('无效的API来源');
             }
             
+            const customFilterSuffix = source === 'custom'
+                ? `&filterAdult=${localStorage.getItem('yellowFilterEnabled') === 'false' ? '0' : '1'}`
+                : '';
             const apiUrl = customApi
-                ? `${customApi}${API_CONFIG.search.path}${encodeURIComponent(searchQuery)}`
+                ? `${customApi}${API_CONFIG.search.path}${encodeURIComponent(searchQuery)}${customFilterSuffix}`
                 : `${API_SITES[source].api}${API_CONFIG.search.path}${encodeURIComponent(searchQuery)}`;
             
             // 添加超时处理

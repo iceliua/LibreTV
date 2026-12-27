@@ -1,6 +1,12 @@
 name = "libretv-api-adapter"
 main = "src/worker.js"
-compatibility_date = "2025-01-01"
+compatibility_date = "2025-12-26"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
 
 [vars]
 # 缓存时长（秒），设为 0 可关闭
@@ -9,6 +15,10 @@ CACHE_TTL = "300"
 TIMEOUT_MS = "3800"
 # 是否默认开启签名 M3U8/视频流反代（true / false）
 PROXY_PLAY_URLS = "false"
+# 是否默认过滤伦理片/福利/成人等敏感分类（true / false）
+FILTER_ADULT = "true"
+# 设为 "true" 可强制锁定过滤，不允许请求参数或 /raw 路由关闭
+# LOCK_FILTER_ADULT = "false"
 
 # 快速单源模式（若同时配置 UPSTREAMS_JSON 且包含 "default"，则以 UPSTREAMS_JSON 为准）
 # UPSTREAM_URL = "https://example.com/api.php/provide/vod"

@@ -55,6 +55,8 @@ npx wrangler secret put STREAM_SECRET
 | `AUTH_TOKEN` | 否 | - | 开启访问令牌校验（通过 `/t/<AUTH_TOKEN>/...` 或 `X-Adapter-Token` 请求头传入） |
 | `STREAM_SECRET` | 否 | 同 `AUTH_TOKEN` | `/stream` 代理 HMAC 签名密钥（建议单独配置固定随机串） |
 | `PROXY_PLAY_URLS` | 否 | `false` | 设为 `true` 时全局将播放地址转为签名 `/stream` 反代地址 |
+| `FILTER_ADULT` | 否 | `true` | 默认过滤「伦理片 / 理论片 / 福利 / 成人」等敏感分类；可在请求中通过 `?filterAdult=0`、`?yellowFilter=false` 或 `/raw/...` 路由覆盖 |
+| `LOCK_FILTER_ADULT` | 否 | `false` | 设为 `true` 后强制锁定过滤，忽略任何关闭请求 |
 | `CACHE_TTL` | 否 | `300` | 边缘缓存秒数（`0`–`3600`） |
 | `TIMEOUT_MS` | 否 | `3800` | 上游请求超时毫秒数（建议 `< 4500`，适配 LibreTV 边缘搜索超时） |
 

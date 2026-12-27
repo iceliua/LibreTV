@@ -249,7 +249,7 @@ function checkAdultAPIsSelected() {
 
         // 恢复原来的描述文字
         if (filterDescription) {
-            filterDescription.innerHTML = '过滤"伦理片"等黄色内容';
+            filterDescription.innerHTML = '过滤"伦理片/福利/成人"等敏感分类（同步控制聚合源）';
         }
 
         // 移除提示信息
@@ -1271,7 +1271,11 @@ async function search(extraAliases = []) {
     const searchSeq = ++currentSearchSeq;
     const totalSources = selectedAPIs.length;
     const yellowFilterEnabled = localStorage.getItem('yellowFilterEnabled') === 'true';
-    const banned = ['伦理片', '福利', '里番动漫', '门事件', '萝莉少女', '制服诱惑', '国产传媒', 'cosplay', '黑丝诱惑', '无码', '日本无码', '有码', '日本有码', 'SWAG', '网红主播', '色情片', '同性片', '福利视频', '福利片'];
+    const banned = [
+        '伦理', '理论片', '三级', '福利', '里番', '门事件', '萝莉', '制服诱惑', '国产传媒',
+        'cosplay', '黑丝', '无码', '有码', 'swag', '网红主播', '色情', '情色', '同性片',
+        '成人', '限制级', '写真', '18+'
+    ];
     const aliases = Array.isArray(extraAliases)
         ? extraAliases.map(a => String(a || '').trim()).filter(a => a && a.toLowerCase() !== query.toLowerCase()).slice(0, 3)
         : [];
@@ -1394,8 +1398,8 @@ async function search(extraAliases = []) {
                 if (Array.isArray(results) && results.length > 0) {
                     for (const item of results) {
                         if (yellowFilterEnabled) {
-                            const typeName = item.type_name || '';
-                            if (banned.some(keyword => typeName.includes(keyword))) continue;
+                            const typeName = String(item.type_name || '').toLowerCase();
+                            if (banned.some(keyword => typeName.includes(keyword)) || /\bav\b/i.test(typeName)) continue;
                         }
                         const key = `${item.source_code}_${item.vod_id}`;
                         if (seenKeys.has(key)) continue;

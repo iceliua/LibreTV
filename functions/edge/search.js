@@ -8,9 +8,9 @@ import { scoreSearchResult, groupSearchResults } from '../../edge-lib/search-cor
 const SOURCE_TIMEOUT_MS = 4500;
 const EDGE_CACHE_TTL = 300; // 5 分钟
 const BANNED_CATEGORIES = [
-    '伦理片', '福利', '里番动漫', '门事件', '萝莉少女', '制服诱惑', '国产传媒',
-    'cosplay', '黑丝诱惑', '无码', '日本无码', '有码', '日本有码', 'SWAG',
-    '网红主播', '色情片', '同性片', '福利视频', '福利片'
+    '伦理', '理论片', '三级', '福利', '里番', '门事件', '萝莉', '制服诱惑', '国产传媒',
+    'cosplay', '黑丝', '无码', '有码', 'swag', '网红主播', '色情', '情色', '同性片',
+    '成人', '限制级', '写真', '18+'
 ];
 
 function hasChinese(str) {
@@ -44,17 +44,18 @@ async function fetchJsonSafe(targetUrl, timeoutMs = SOURCE_TIMEOUT_MS) {
     }
 }
 
-async function searchSingleSource(source, primaryQuery, upstreamQueries, scoreQueries) {
+async function searchSingleSource(source, primaryQuery, upstreamQueries, scoreQueries, yellowFilter = true) {
     const started = Date.now();
     const seenIds = new Set();
     const collected = [];
     let ok = false;
 
     const queryList = upstreamQueries.slice(0, 2);
+    const customFilterSuffix = source.isCustom ? `&filterAdult=${yellowFilter ? '1' : '0'}` : '';
 
     for (const q of queryList) {
         const base = source.api.replace(/\/+$/, '');
-        const page1Url = `${base}?ac=videolist&wd=${encodeURIComponent(q)}`;
+        const page1Url = `${base}?ac=videolist&wd=${encodeURIComponent(q)}${customFilterSuffix}`;
         const data = await fetchJsonSafe(page1Url);
         if (!data || !Array.isArray(data.list)) continue;
         ok = true;
@@ -91,7 +92,7 @@ async function searchSingleSource(source, primaryQuery, upstreamQueries, scoreQu
         const pageCount = parseInt(data.pagecount, 10) || 1;
         // 防垃圾抓取保护：总页数 <= 20 且第一页有相关结果才拉取第 2 页
         if (pageCount > 1 && pageCount <= 20 && relevantOnPage1 > 0) {
-            const page2Url = `${base}?ac=videolist&wd=${encodeURIComponent(q)}&pg=2`;
+            const page2Url = `${base}?ac=videolist&wd=${encodeURIComponent(q)}&pg=2${customFilterSuffix}`;
             const page2Data = await fetchJsonSafe(page2Url);
             if (page2Data && Array.isArray(page2Data.list)) {
                 processPage(page2Data.list);
@@ -227,7 +228,7 @@ export async function onRequest(context) {
 
     const startedAt = Date.now();
     const outcomes = await Promise.all(
-        resolvedSources.map(src => searchSingleSource(src, query, upstreamQueries, scoreQueries))
+        resolvedSources.map(src => searchSingleSource(src, query, upstreamQueries, scoreQueries, yellowFilter))
     );
 
     let allItems = [];
@@ -241,8 +242,10 @@ export async function onRequest(context) {
 
     if (yellowFilter) {
         allItems = allItems.filter(item => {
-            const typeName = item.type_name || '';
-            return !BANNED_CATEGORIES.some(kw => typeName.includes(kw));
+            const typeName = String(item.type_name || '').toLowerCase();
+            if (!typeName) return true;
+            if (BANNED_CATEGORIES.some(kw => typeName.includes(kw))) return false;
+            return !/\bav\b/i.test(typeName);
         });
     }
 

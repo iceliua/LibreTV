@@ -8,6 +8,28 @@ const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36
 const DEFAULT_STREAM_TTL_SEC = 6 * 3600;
 const MAX_REDIRECT_HOPS = 5;
 const SAFE_PLAIN_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const ADULT_CATEGORY_KEYWORDS = [
+    '伦理', '理论片', '三级', '福利', '色情', '情色', '成人', '里番',
+    '无码', '有码', '门事件', '萝莉', '制服诱惑', '黑丝', '国产传媒',
+    '网红主播', 'swag', '同性片', '限制级', '写真', '禁片', '18+',
+    'av女优', '中文字幕av'
+];
+
+function isAdultContentItem(item) {
+    if (!item || typeof item !== 'object') return false;
+    const typeName = String(item.type_name || '').toLowerCase().trim();
+    if (!typeName) return false;
+    if (ADULT_CATEGORY_KEYWORDS.some(kw => typeName.includes(kw))) return true;
+    return /\bav\b/i.test(typeName);
+}
+
+function parseBoolParam(raw) {
+    if (raw === null || raw === undefined) return null;
+    const v = String(raw).trim().toLowerCase();
+    if (v === '1' || v === 'true' || v === 'yes' || v === 'on') return true;
+    if (v === '0' || v === 'false' || v === 'no' || v === 'off') return false;
+    return null;
+}
 
 let ephemeralStreamSecret = '';
 
@@ -304,13 +326,16 @@ function loadConfig(env = {}) {
         authToken,
         streamSecret,
         globalProxyStream: String(env.PROXY_PLAY_URLS || '').toLowerCase() === 'true',
-        streamTtlSec: clampInt(env.STREAM_TTL_SEC, DEFAULT_STREAM_TTL_SEC, 60, 86400)
+        streamTtlSec: clampInt(env.STREAM_TTL_SEC, DEFAULT_STREAM_TTL_SEC, 60, 86400),
+        filterAdult: String(env.FILTER_ADULT || '').toLowerCase() !== 'false',
+        lockFilterAdult: String(env.LOCK_FILTER_ADULT || '').toLowerCase() === 'true'
     };
 }
 
 function parseRoute(pathname) {
     let cleanPath = pathname.replace(/\/+$/, '') || '/';
     let pathToken = '';
+    let filterMode = null; // 'clean' | 'raw' | null
 
     const tokenMatch = cleanPath.match(/^\/t\/([^/]+)(\/.*)?$/);
     if (tokenMatch) {
@@ -322,14 +347,20 @@ function parseRoute(pathname) {
         cleanPath = tokenMatch[2] || '/';
     }
 
+    const filterMatch = cleanPath.match(/^\/(clean|raw)(\/.*)?$/i);
+    if (filterMatch) {
+        filterMode = filterMatch[1].toLowerCase();
+        cleanPath = filterMatch[2] || '/';
+    }
+
     if (cleanPath === '/' || cleanPath === '/health') {
-        return { kind: 'health', pathToken };
+        return { kind: 'health', pathToken, filterMode };
     }
     if (cleanPath === '/stream') {
-        return { kind: 'stream', pathToken };
+        return { kind: 'stream', pathToken, filterMode };
     }
     if (cleanPath === '/api' || cleanPath === '/api.php/provide/vod') {
-        return { kind: 'api', sourceKey: 'default', pathToken };
+        return { kind: 'api', sourceKey: 'default', pathToken, filterMode };
     }
 
     const srcMatch = cleanPath.match(/^\/s\/([^/]+)(?:\/api\.php\/provide\/vod|\/api)?$/);
@@ -338,10 +369,21 @@ function parseRoute(pathname) {
         try {
             sourceKey = decodeURIComponent(srcMatch[1]);
         } catch {}
-        return { kind: 'api', sourceKey, pathToken };
+        return { kind: 'api', sourceKey, pathToken, filterMode };
     }
 
-    return { kind: 'notfound', pathToken };
+    return { kind: 'notfound', pathToken, filterMode };
+}
+
+function resolveEffectiveFilterAdult(route, url, config) {
+    if (config.lockFilterAdult) return true;
+    if (route.filterMode === 'clean') return true;
+    if (route.filterMode === 'raw') return false;
+    const paramOverride =
+        parseBoolParam(url.searchParams.get('filterAdult')) ??
+        parseBoolParam(url.searchParams.get('yellowFilter'));
+    if (paramOverride !== null) return paramOverride;
+    return Boolean(config.filterAdult);
 }
 
 function isAuthorized(request, url, route, config) {
@@ -1198,6 +1240,7 @@ export default {
                 service: 'libretv-api-adapter',
                 version: VERSION,
                 authRequired: Boolean(config.authToken),
+                filterAdultDefault: Boolean(config.filterAdult),
                 sources: Object.keys(config.sources)
             }, 200, { 'Cache-Control': 'no-store' });
         }
@@ -1229,12 +1272,14 @@ export default {
         const ids = String(url.searchParams.get('ids') || '').trim();
         const pg = clampInt(url.searchParams.get('pg'), 1, 1, 10000);
         const nocache = url.searchParams.get('nocache') === '1';
+        const effectiveFilterAdult = resolveEffectiveFilterAdult(route, url, config);
         const params = { ac, wd, ids, pg };
 
         // Cloudflare Workers 边缘缓存（Node 测试环境自动跳过）
         const edgeCache = (typeof caches !== 'undefined' && caches.default) ? caches.default : null;
         const cacheKeyUrl = new URL(`${url.origin}/__cache/${encodeURIComponent(route.sourceKey)}`);
         cacheKeyUrl.searchParams.set('ac', ac);
+        cacheKeyUrl.searchParams.set('fa', effectiveFilterAdult ? '1' : '0');
         if (ids) cacheKeyUrl.searchParams.set('ids', ids);
         else {
             if (wd) cacheKeyUrl.searchParams.set('wd', wd);
@@ -1248,16 +1293,30 @@ export default {
                 const hitHeaders = new Headers(hit.headers);
                 hitHeaders.set('X-Adapter-Cache', 'HIT');
                 hitHeaders.set('X-Adapter-Source', route.sourceKey);
+                hitHeaders.set('X-Adapter-Filter-Adult', effectiveFilterAdult ? '1' : '0');
                 return new Response(hit.body, { status: hit.status, headers: hitHeaders });
             }
         }
 
         try {
-            const payload = await dispatchSource(source, params, {
+            let payload = await dispatchSource(source, params, {
                 config,
                 origin: url.origin,
                 shouldProxy: source.proxyStream !== undefined ? Boolean(source.proxyStream) : config.globalProxyStream
             });
+
+            if (effectiveFilterAdult && (!params.ids || config.lockFilterAdult) && Array.isArray(payload?.list)) {
+                const origLen = payload.list.length;
+                const filteredList = payload.list.filter(item => !isAdultContentItem(item));
+                const removed = origLen - filteredList.length;
+                if (removed > 0) {
+                    payload = {
+                        ...payload,
+                        total: Math.max(0, (Number(payload.total) || origLen) - removed),
+                        list: filteredList
+                    };
+                }
+            }
 
             const cacheControl = config.cacheTtl > 0
                 ? `public, max-age=${config.cacheTtl}`
@@ -1266,7 +1325,8 @@ export default {
             const response = jsonResponse(payload, 200, {
                 'Cache-Control': cacheControl,
                 'X-Adapter-Cache': 'MISS',
-                'X-Adapter-Source': route.sourceKey
+                'X-Adapter-Source': route.sourceKey,
+                'X-Adapter-Filter-Adult': effectiveFilterAdult ? '1' : '0'
             });
 
             if (edgeCache && config.cacheTtl > 0 && !nocache) {

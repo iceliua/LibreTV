@@ -373,3 +373,60 @@ test('/stream enforces HMAC signature, blocks SSRF, rewrites M3U8, and forwards 
     assert.equal(segRes.headers.get('content-range'), 'bytes 0-12/13');
     assert.equal(seenRequests[1].headers.get('Range'), 'bytes=0-12');
 });
+
+test('adult content filter defaults ON, supports per-request override, and honors LOCK_FILTER_ADULT', async () => {
+    const sampleList = [
+        { vod_id: '1', vod_name: 'Avatar', type_name: '科幻片', vod_play_from: 'm3u8', vod_play_url: 'HD$https://cdn.example/avatar.m3u8' },
+        { vod_id: '2', vod_name: '某伦理电影', type_name: '伦理片', vod_play_from: 'm3u8', vod_play_url: 'HD$https://cdn.example/2.m3u8' },
+        { vod_id: '3', vod_name: '某理论电影', type_name: '理论片', vod_play_from: 'm3u8', vod_play_url: 'HD$https://cdn.example/3.m3u8' },
+        { vod_id: '4', vod_name: '某福利视频', type_name: '福利视频', vod_play_from: 'm3u8', vod_play_url: 'HD$https://cdn.example/4.m3u8' },
+        { vod_id: '5', vod_name: '某成人动漫', type_name: '成人动漫', vod_play_from: 'm3u8', vod_play_url: 'HD$https://cdn.example/5.m3u8' },
+        { vod_id: '6', vod_name: '某电影', type_name: 'AV', vod_play_from: 'm3u8', vod_play_url: 'HD$https://cdn.example/6.m3u8' }
+    ];
+
+    globalThis.fetch = async () => new Response(JSON.stringify({
+        code: 1,
+        page: 1,
+        pagecount: 1,
+        total: sampleList.length,
+        list: sampleList
+    }), { headers: { 'content-type': 'application/json' } });
+
+    const baseEnv = { UPSTREAM_URL: 'https://up.example/api.php/provide/vod' };
+
+    // 1. /health reports filterAdultDefault: true
+    const health = await (await worker.fetch(new Request('https://adapter.example/health'), baseEnv)).json();
+    assert.equal(health.filterAdultDefault, true);
+
+    // 2. Default ON filters out adult categories while keeping normal Avatar
+    const defRes = await worker.fetch(new Request('https://adapter.example/api?ac=videolist&wd=test'), baseEnv);
+    assert.equal(defRes.headers.get('X-Adapter-Filter-Adult'), '1');
+    const defData = await defRes.json();
+    assert.equal(defData.list.length, 1);
+    assert.equal(defData.list[0].vod_name, 'Avatar');
+    assert.equal(defData.total, 1);
+
+    // 3. Query param override (&filterAdult=0 / &yellowFilter=false)
+    const off1 = await worker.fetch(new Request('https://adapter.example/api?ac=videolist&wd=test&filterAdult=0'), baseEnv);
+    assert.equal(off1.headers.get('X-Adapter-Filter-Adult'), '0');
+    assert.equal((await off1.json()).list.length, 6);
+
+    const off2 = await worker.fetch(new Request('https://adapter.example/api?ac=videolist&wd=test&yellowFilter=false'), baseEnv);
+    assert.equal(off2.headers.get('X-Adapter-Filter-Adult'), '0');
+    assert.equal((await off2.json()).list.length, 6);
+
+    // 4. Route prefix override (/raw/api and /clean/api)
+    const rawRes = await worker.fetch(new Request('https://adapter.example/raw/api?ac=videolist&wd=test'), baseEnv);
+    assert.equal(rawRes.headers.get('X-Adapter-Filter-Adult'), '0');
+    assert.equal((await rawRes.json()).list.length, 6);
+
+    const cleanRes = await worker.fetch(new Request('https://adapter.example/clean/api?ac=videolist&wd=test'), { ...baseEnv, FILTER_ADULT: 'false' });
+    assert.equal(cleanRes.headers.get('X-Adapter-Filter-Adult'), '1');
+    assert.equal((await cleanRes.json()).list.length, 1);
+
+    // 5. LOCK_FILTER_ADULT=true blocks all bypasses
+    const lockedEnv = { ...baseEnv, LOCK_FILTER_ADULT: 'true' };
+    const locked1 = await worker.fetch(new Request('https://adapter.example/raw/api?ac=videolist&wd=test&filterAdult=0'), lockedEnv);
+    assert.equal(locked1.headers.get('X-Adapter-Filter-Adult'), '1');
+    assert.equal((await locked1.json()).list.length, 1);
+});
