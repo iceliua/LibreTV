@@ -215,13 +215,17 @@
         return raw;
     }
 
-    async function fetchViaProxyJson(targetUrl, timeoutMs = REQUEST_TIMEOUT_MS) {
+    async function fetchViaProxyJson(targetUrl, timeoutMs = REQUEST_TIMEOUT_MS, bypassCache = false) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
-            const proxied = await buildSignedProxyUrl(targetUrl);
+            let proxied = await buildSignedProxyUrl(targetUrl);
+            if (bypassCache) {
+                proxied += (proxied.includes('?') ? '&' : '?') + `_t=${Date.now()}`;
+            }
             const resp = await fetch(proxied, {
                 headers: { Accept: 'application/json, text/plain, */*' },
+                cache: bypassCache ? 'no-store' : 'default',
                 signal: controller.signal
             });
             clearTimeout(timer);
@@ -246,10 +250,8 @@
         }
         container.innerHTML = adultSources.map((src, idx) => {
             const active = idx === activeSourceIndex;
-            const cls = active
-                ? 'bg-pink-600 text-white border-pink-400 shadow-sm'
-                : 'bg-white/5 hover:bg-white/15 text-gray-200 border-white/10';
-            return `<button type="button" data-source-idx="${idx}" class="px-3 py-1.5 rounded-xl text-xs font-medium border transition-all whitespace-nowrap flex-shrink-0 ${cls}">${escapeHtml(src.name)}</button>`;
+            const cls = active ? 'adult-chip-active shadow-sm' : 'adult-chip';
+            return `<button type="button" data-source-idx="${idx}" class="px-3 py-1.5 rounded-xl text-xs font-medium transition-all whitespace-nowrap flex-shrink-0 ${cls}">${escapeHtml(src.name)}</button>`;
         }).join('');
         container.querySelectorAll('[data-source-idx]').forEach(btn => {
             btn.onclick = () => {
@@ -291,10 +293,8 @@
         const list = [{ id: '', name: '全部' }, ...(Array.isArray(categories) ? categories : [])];
         container.innerHTML = list.map(cat => {
             const active = String(activeTypeId) === String(cat.id);
-            const cls = active
-                ? 'bg-pink-500 text-white border-pink-400 font-semibold'
-                : 'bg-white/5 hover:bg-pink-500/20 text-gray-300 border-white/10';
-            return `<button type="button" data-type-id="${escapeHtml(cat.id)}" class="px-3 py-1 rounded-full text-xs border transition-all whitespace-nowrap flex-shrink-0 ${cls}">${escapeHtml(cat.name)}</button>`;
+            const cls = active ? 'adult-chip-active' : 'adult-chip';
+            return `<button type="button" data-type-id="${escapeHtml(cat.id)}" class="px-3 py-1 rounded-full text-xs transition-all whitespace-nowrap flex-shrink-0 ${cls}">${escapeHtml(cat.name)}</button>`;
         }).join('');
         container.querySelectorAll('[data-type-id]').forEach(btn => {
             btn.onclick = () => {
@@ -338,7 +338,7 @@
         }
     }
 
-    async function loadVideos({ source, typeId, query, page }) {
+    async function loadVideos({ source, typeId, query, page, bypassCache = false }) {
         const base = normalizeUrl(source.url);
         let primaryUrl;
         let fallbackUrl;
@@ -356,7 +356,7 @@
 
         let data = null;
         try {
-            data = await fetchViaProxyJson(primaryUrl);
+            data = await fetchViaProxyJson(primaryUrl, REQUEST_TIMEOUT_MS, bypassCache);
         } catch (err) {
             console.warn('主列表请求失败，将重试备用参数:', err?.message || err);
         }
@@ -364,7 +364,7 @@
         let list = Array.isArray(data?.list) ? data.list : [];
         if (list.length === 0) {
             await delay(RETRY_DELAY_MS);
-            data = await fetchViaProxyJson(fallbackUrl);
+            data = await fetchViaProxyJson(fallbackUrl, REQUEST_TIMEOUT_MS, bypassCache);
             list = Array.isArray(data?.list) ? data.list : [];
         }
 
@@ -421,14 +421,14 @@
             const typeName = escapeHtml(item?.type_name || '');
             const year = escapeHtml(item?.vod_year || '');
             return `
-                <article data-item-idx="${idx}" class="group rounded-xl overflow-hidden bg-[#0f172a]/90 border border-white/10 hover:border-pink-400/60 cursor-pointer transition-all hover:-translate-y-0.5 shadow-lg flex flex-col">
+                <article data-item-idx="${idx}" class="group adult-card overflow-hidden cursor-pointer shadow-lg flex flex-col">
                     <div class="relative aspect-video bg-black overflow-hidden">
                         <img src="${cover}" alt="${title}" loading="lazy" referrerpolicy="no-referrer"
                              onerror="this.onerror=null; this.src='image/nomedia.png';"
                              class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300">
-                        <div class="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent"></div>
-                        ${typeName ? `<span class="absolute top-1.5 left-1.5 text-[10px] px-1.5 py-0.5 rounded bg-pink-600/85 text-white truncate max-w-[75%]">${typeName}</span>` : ''}
-                        ${badge ? `<span class="absolute bottom-1.5 right-1.5 text-[10px] px-1.5 py-0.5 rounded bg-black/75 text-gray-100 font-medium">${badge}</span>` : ''}
+                        <div class="absolute inset-0" style="background: linear-gradient(to top, rgba(0,0,0,0.82), transparent 55%);"></div>
+                        ${typeName ? `<span class="absolute top-1.5 left-1.5 text-[10px] px-1.5 py-0.5 rounded adult-badge-solid truncate max-w-[75%]">${typeName}</span>` : ''}
+                        ${badge ? `<span class="absolute bottom-1.5 right-1.5 text-[10px] px-1.5 py-0.5 rounded adult-badge-dark font-medium">${badge}</span>` : ''}
                     </div>
                     <div class="p-2.5 flex flex-col gap-1 flex-1">
                         <h3 class="text-xs font-medium text-white line-clamp-2 leading-snug" title="${title}">${title}</h3>
@@ -466,7 +466,29 @@
         info.textContent = `第 ${currentPage} / ${totalPages} 页`;
     }
 
-    async function loadCurrentView() {
+    function hideUpstreamWarn() {
+        const warnEl = document.getElementById('adultUpstreamWarn');
+        if (warnEl) {
+            warnEl.classList.add('hidden');
+            warnEl.innerHTML = '';
+        }
+    }
+
+    function showUpstreamWarn(source, count) {
+        const warnEl = document.getElementById('adultUpstreamWarn');
+        if (!warnEl) return;
+        warnEl.innerHTML = `
+            <span class="leading-relaxed">⚠️ 当前源「${escapeHtml(source.name)}」仅返回 ${count} 条结果（疑似上游站开启了防采集/随机诱饵限流，并非播放器故障）。建议在右上角「管理成人源」更换其他标准苹果 CMS JSON 源，或点击右侧重试。</span>
+            <button type="button" id="adultWarnRetryBtn" class="px-3 py-1 rounded-lg text-xs font-semibold adult-btn-ghost whitespace-nowrap flex-shrink-0">重新拉取</button>
+        `;
+        warnEl.classList.remove('hidden');
+        const retryBtn = warnEl.querySelector('#adultWarnRetryBtn');
+        if (retryBtn) {
+            retryBtn.onclick = () => loadCurrentView(true);
+        }
+    }
+
+    async function loadCurrentView(bypassCache = false) {
         const statusBar = document.getElementById('adultStatusBar');
         const loading = document.getElementById('adultLoading');
         const empty = document.getElementById('adultEmptyState');
@@ -476,6 +498,7 @@
             clearTimeout(categoryTimer);
             categoryTimer = null;
         }
+        hideUpstreamWarn();
 
         const source = adultSources[activeSourceIndex];
         if (!source) {
@@ -500,7 +523,8 @@
                 source,
                 typeId: activeTypeId,
                 query: activeQuery,
-                page: currentPage
+                page: currentPage,
+                bypassCache
             });
             if (seq !== loadSeq) return;
 
@@ -512,6 +536,14 @@
             if (loading) loading.classList.add('hidden');
             renderVideoGrid(currentItems);
             renderPagination();
+
+            const queryLower = activeQuery.toLowerCase();
+            const isDecoyBrowse = !activeQuery && res.total <= 1 && res.list.length <= 1;
+            const isDecoySearch = Boolean(activeQuery) && res.list.length <= 1 &&
+                !res.list.some(it => String(it?.vod_name || '').toLowerCase().includes(queryLower));
+            if (isDecoyBrowse || isDecoySearch) {
+                showUpstreamWarn(source, res.list.length);
+            }
 
             if (statusBar) {
                 const modeLabel = activeQuery ? `搜索「${activeQuery}」` : (activeTypeId ? '分类浏览' : '最新更新');
@@ -591,10 +623,8 @@
         sec.classList.remove('hidden');
         listEl.innerHTML = activeEpisodes.map((ep, idx) => {
             const active = idx === activeEpisodeIdx;
-            const cls = active
-                ? 'bg-pink-600 text-white border-pink-400'
-                : 'bg-white/5 hover:bg-white/15 text-gray-200 border-white/10';
-            return `<button type="button" data-ep-idx="${idx}" class="px-2.5 py-1 rounded-lg text-xs border transition-colors ${cls}">${escapeHtml(ep.label)}</button>`;
+            const cls = active ? 'adult-chip-active' : 'adult-chip';
+            return `<button type="button" data-ep-idx="${idx}" class="px-2.5 py-1 rounded-lg text-xs transition-colors ${cls}">${escapeHtml(ep.label)}</button>`;
         }).join('');
         listEl.querySelectorAll('[data-ep-idx]').forEach(btn => {
             btn.onclick = () => {
@@ -766,16 +796,16 @@
         const box = document.getElementById('adultSourceListBox');
         if (!box) return;
         if (adultSources.length === 0) {
-            box.innerHTML = '<div class="text-xs text-gray-500 text-center py-4 bg-black/25 rounded-xl">暂无 18+ 独立源</div>';
+            box.innerHTML = '<div class="text-xs text-gray-500 text-center py-4 adult-subpanel">暂无 18+ 独立源</div>';
             return;
         }
         box.innerHTML = adultSources.map(src => `
-            <div class="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-black/35 border border-white/10">
+            <div class="flex items-center justify-between gap-2 p-2.5 adult-subpanel">
                 <div class="min-w-0 flex-1">
                     <div class="text-xs font-medium text-pink-300 truncate">${escapeHtml(src.name)}</div>
                     <div class="text-[11px] text-gray-400 truncate">${escapeHtml(src.url)}</div>
                 </div>
-                <button type="button" data-del-raw="${src.rawIndex}" class="px-2 py-1 rounded-lg bg-red-500/20 hover:bg-red-500/40 text-red-300 text-xs flex-shrink-0">删除</button>
+                <button type="button" data-del-raw="${src.rawIndex}" class="px-2 py-1 rounded-lg adult-btn-danger text-xs flex-shrink-0">删除</button>
             </div>
         `).join('');
         box.querySelectorAll('[data-del-raw]').forEach(btn => {

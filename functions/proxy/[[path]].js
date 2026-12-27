@@ -101,6 +101,18 @@ export async function onRequest(context) {
         return target.includes('ac=videolist') || target.includes('ac=detail') || target.includes('movie.douban.com/j/');
     }
 
+    function isSuspiciousEmptyOrDecoyVodList(target, content) {
+        if (!target || typeof content !== 'string') return false;
+        if (!(target.includes('ac=videolist') || target.includes('ac=detail'))) return false;
+        if (target.includes('ids=')) return false;
+        try {
+            const data = JSON.parse(content);
+            return Boolean(data && Array.isArray(data.list) && data.list.length <= 1);
+        } catch {
+            return false;
+        }
+    }
+
     function isBinaryContent(target, contentType) {
         if (isDoubanImageUrl(target)) return true;
         if (contentType) {
@@ -444,7 +456,8 @@ export async function onRequest(context) {
         }
 
         const isLiveM3u8 = isM3u8Content(upstream.content, upstream.contentType) && !upstream.content.includes('#EXT-X-ENDLIST');
-        if (kvNamespace && !isLiveM3u8) {
+        const isDecoyVod = isSuspiciousEmptyOrDecoyVodList(targetUrl, upstream.content);
+        if (kvNamespace && !isLiveM3u8 && !isDecoyVod) {
             try {
                 const headersToCache = {};
                 upstream.responseHeaders.forEach((value, key) => {
@@ -468,15 +481,18 @@ export async function onRequest(context) {
             return createM3u8Response(processedM3u8);
         }
 
+        const shouldCacheText = isCacheableGet && !isDecoyVod;
         const finalHeaders = new Headers(upstream.responseHeaders);
         finalHeaders.delete('content-encoding');
         finalHeaders.delete('content-length');
-        finalHeaders.set('Cache-Control', `public, max-age=${isCacheableGet ? edgeCacheTtl : CACHE_TTL}`);
+        finalHeaders.set('Cache-Control', shouldCacheText ? `public, max-age=${edgeCacheTtl}` : 'no-store');
         finalHeaders.set('Access-Control-Allow-Origin', '*');
         finalHeaders.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
         finalHeaders.set('Access-Control-Allow-Headers', '*');
         const textResp = new Response(upstream.content, { status: 200, headers: finalHeaders });
-        putInEdgeCache(textResp);
+        if (shouldCacheText) {
+            putInEdgeCache(textResp);
+        }
         return textResp;
     } catch (error) {
         logDebug(`处理代理请求时发生错误: ${error.message}`);
