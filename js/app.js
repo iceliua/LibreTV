@@ -1593,10 +1593,89 @@ async function switchGroupDetailTab(srcIdx) {
 }
 window.switchGroupDetailTab = switchGroupDetailTab;
 
+function renderResolutionBadgeHtml(resolution) {
+    const res = String(resolution || '').trim().toUpperCase();
+    if (!res) return '';
+    let cls = 'res-badge-sd';
+    if (res === '4K' || res === '2160P') cls = 'res-badge-4k';
+    else if (res === '1080P') cls = 'res-badge-1080';
+    else if (res === '720P') cls = 'res-badge-720';
+    return `<span class="res-badge ${cls}">${escapeHtmlStr(res)}</span>`;
+}
+
+function updateModalSourceTabBadge(idx, probeResult) {
+    const el = document.getElementById(`modal_src_res_${idx}`);
+    if (!el || !probeResult) return;
+    if (!probeResult.ok) {
+        el.innerHTML = `<span class="res-badge res-status-err">不可用</span>`;
+        return;
+    }
+    const resBadge = renderResolutionBadgeHtml(probeResult.resolution);
+    const msText = probeResult.ms >= 0 ? `<span class="text-[10px] opacity-80 ml-1">${probeResult.ms}ms</span>` : '';
+    el.innerHTML = `${resBadge}${msText}`;
+}
+
+async function probeActiveDetailGroupQualities(group) {
+    if (!group || !Array.isArray(group.sources) || group.sources.length === 0 || group._probeStarted) return;
+    group._probeStarted = true;
+    const candidates = group.sources.slice(0, 6);
+
+    try {
+        const detailResults = await Promise.all(candidates.map(async (src, idx) => {
+            try {
+                const apiParams = buildDetailApiParams(src.source_code);
+                if (!apiParams) return null;
+                const resp = await fetch(`/api/detail?id=${encodeURIComponent(src.vod_id)}${apiParams}`);
+                if (!resp.ok) return null;
+                const data = await resp.json();
+                if (!data || !Array.isArray(data.episodes) || data.episodes.length === 0) return null;
+                return { idx, src, firstUrl: data.episodes[0] };
+            } catch {
+                return null;
+            }
+        }));
+
+        const valid = detailResults.filter(Boolean);
+        if (valid.length === 0) return;
+
+        const probeUrl = window.ProxyAuth?.addAuthToProxyUrl
+            ? await window.ProxyAuth.addAuthToProxyUrl('/edge/probe')
+            : '/edge/probe';
+        const probeResp = await fetch(probeUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                candidates: valid.map(v => ({
+                    source_code: v.src.source_code,
+                    source_name: v.src.source_name,
+                    vod_id: v.src.vod_id,
+                    url: v.firstUrl
+                }))
+            })
+        });
+        if (!probeResp.ok) return;
+        const probeData = await probeResp.json();
+        const probedMap = new Map();
+        for (const r of (probeData.results || [])) {
+            probedMap.set(`${r.source_code}::${r.vod_id}`, r);
+        }
+        group._probedMap = probedMap;
+
+        if (activeDetailGroup === group) {
+            group.sources.forEach((s, idx) => {
+                const matched = probedMap.get(`${s.source_code}::${s.vod_id}`);
+                if (matched) updateModalSourceTabBadge(idx, matched);
+            });
+        }
+    } catch {
+        // 后台清晰度探测失败不影响正常选集
+    }
+}
+
 async function smartPlayGroup() {
     if (!activeDetailGroup || !Array.isArray(activeDetailGroup.sources) || activeDetailGroup.sources.length === 0) return;
-    const candidates = activeDetailGroup.sources.slice(0, 4);
-    showLoading('正在探测最快可用源...');
+    const candidates = activeDetailGroup.sources.slice(0, 6);
+    showLoading('正在探测各源真实清晰度与速度...');
 
     try {
         const detailResults = await Promise.all(candidates.map(async (src) => {
@@ -1627,7 +1706,7 @@ async function smartPlayGroup() {
         }
 
         let chosen = valid[0];
-        // 调用 /edge/probe 真实测速与清晰度排序
+        // 调用 /edge/probe 真实测速与清晰度排序（4K > 1080P > 720P > SD > 最快）
         try {
             const probeUrl = window.ProxyAuth?.addAuthToProxyUrl
                 ? await window.ProxyAuth.addAuthToProxyUrl('/edge/probe')
@@ -1652,7 +1731,7 @@ async function smartPlayGroup() {
                     if (matched) {
                         chosen = matched;
                         const label = [best.resolution, `${best.ms}ms`].filter(Boolean).join(' · ');
-                        showToast(`已选中最快源：${chosen.src.source_name}${label ? ` (${label})` : ''}`, 'success');
+                        showToast(`已选中最高清源：${chosen.src.source_name}${label ? ` (${label})` : ''}`, 'success');
                     }
                 }
             }
@@ -1698,13 +1777,16 @@ async function renderGroupDetailSource(srcIdx) {
         saveGroupSourcesForPlayer(group, displayTitle);
 
         const isFav = window.FavoritesManager ? window.FavoritesManager.isFavorited(displayTitle) : false;
+        const preferHighQuality = (localStorage.getItem('preferredQuality') || 'highest') === 'highest';
+        const smartPlayLabel = preferHighQuality ? '⚡ 自动选最高清源播放' : '⚡ 智能选最快源播放';
         const tabsHtml = `
             <div class="flex flex-wrap items-center justify-between gap-2 mb-4 pb-3 border-b border-white/10">
                 <div class="flex flex-wrap gap-1.5">
                     ${group.sources.map((s, idx) => `
                         <button type="button" onclick="switchGroupDetailTab(${idx})"
-                                class="px-3 py-1.5 rounded-lg text-xs font-medium transition-all ${idx === srcIdx ? 'bg-cyan-500 text-white shadow-sm' : 'bg-white/10 text-gray-300 hover:bg-white/20'}">
-                            ${escapeHtmlStr(s.source_name)}${s.vod_remarks ? ` <span class="opacity-75">· ${escapeHtmlStr(s.vod_remarks)}</span>` : ''}
+                                class="px-3 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${idx === srcIdx ? 'bg-cyan-500 text-white shadow-sm' : 'bg-white/10 text-gray-300 hover:bg-white/20'}">
+                            <span>${escapeHtmlStr(s.source_name)}${s.vod_remarks ? ` <span class="opacity-75">· ${escapeHtmlStr(s.vod_remarks)}</span>` : ''}</span>
+                            <span id="modal_src_res_${idx}" class="ml-0.5"></span>
                         </button>
                     `).join('')}
                 </div>
@@ -1715,7 +1797,7 @@ async function renderGroupDetailSource(srcIdx) {
                     </button>
                     <button type="button" onclick="smartPlayGroup()"
                             class="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-black shadow-md transition-all flex items-center gap-1 flex-shrink-0">
-                        ⚡ 智能选最快源播放
+                        ${smartPlayLabel}
                     </button>
                 </div>
             </div>
@@ -1813,6 +1895,16 @@ async function renderGroupDetailSource(srcIdx) {
         }
 
         modal.classList.remove('hidden');
+
+        // 渲染已缓存的清晰度探测徽章，或启动后台异步探测
+        if (group._probedMap instanceof Map) {
+            group.sources.forEach((s, idx) => {
+                const matched = group._probedMap.get(`${s.source_code}::${s.vod_id}`);
+                if (matched) updateModalSourceTabBadge(idx, matched);
+            });
+        } else {
+            probeActiveDetailGroupQualities(group);
+        }
     } catch (error) {
         console.error('获取详情错误:', error);
         showToast('获取详情失败，请稍后重试', 'error');

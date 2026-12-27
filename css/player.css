@@ -440,3 +440,62 @@ input:checked + .slider:before {
 #player.video-enhance-soft video {
     filter: contrast(0.96) saturate(0.92) sepia(0.08) brightness(0.96);
 }
+
+/* 清晰度探测徽章与源卡片样式 */
+.res-badge {
+    display: inline-block;
+    font-size: 10px;
+    line-height: 1.2;
+    padding: 2px 6px;
+    border-radius: 6px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    vertical-align: middle;
+}
+
+.res-badge-4k {
+    background: linear-gradient(135deg, #f59e0b, #fbbf24);
+    color: #111827;
+}
+
+.res-badge-1080 {
+    background: #06b6d4;
+    color: #04131a;
+}
+
+.res-badge-720 {
+    background: #10b981;
+    color: #041c13;
+}
+
+.res-badge-sd {
+    background: #475569;
+    color: #f1f5f9;
+}
+
+.res-status-ok {
+    background: rgba(16, 185, 129, 0.9);
+    color: #ffffff;
+}
+
+.res-status-slow {
+    background: rgba(245, 158, 11, 0.9);
+    color: #111827;
+}
+
+.res-status-err {
+    background: rgba(239, 68, 68, 0.9);
+    color: #ffffff;
+}
+
+.res-source-card {
+    background: rgba(15, 23, 42, 0.88);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 12px;
+    transition: all 0.2s ease;
+}
+
+.res-source-card:hover {
+    border-color: rgba(34, 211, 238, 0.65);
+    background: rgba(30, 41, 59, 0.95);
+}

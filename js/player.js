@@ -423,6 +423,11 @@ function initializePageContent() {
     // 渲染源信息
     renderResourceInfoBar();
 
+    // 后台异步探测同片各源真实清晰度，填充画质下拉框
+    if (Array.isArray(currentGroupSources) && currentGroupSources.length > 1) {
+        probePlayerSourcesForQuality();
+    }
+
     // 更新集数信息
     updateEpisodeInfo();
 
@@ -736,10 +741,25 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                     }
                 });
 
-                // 起播看门狗：9 秒内未开始播放则自动尝试代理/下一源
+                // 起播看门狗：9 秒内未开始播放则先尝试代理，再自动切源
                 if (startupWatchdogTimer) clearTimeout(startupWatchdogTimer);
                 startupWatchdogTimer = setTimeout(() => {
                     if (!playbackStarted && !window.isSwitchingVideo) {
+                        if (!proxyFallbackTriggered && !isProxiedUrl && /^https?:\/\//i.test(url)) {
+                            proxyFallbackTriggered = true;
+                            const proxyBuilder = window.ProxyAuth?.addAuthToProxyUrl
+                                ? window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(url))
+                                : Promise.resolve(PROXY_URL + encodeURIComponent(url));
+                            proxyBuilder.then(proxiedVideoUrl => {
+                                console.warn('直连起播超时，尝试通过内部代理播放...');
+                                initPlayer(proxiedVideoUrl, true);
+                            }).catch(() => {
+                                if (autoFailoverEnabled) {
+                                    autoSwitchToNextSource(pendingResumeTime || 0, '线路起播超时');
+                                }
+                            });
+                            return;
+                        }
                         if (autoFailoverEnabled) {
                             autoSwitchToNextSource(pendingResumeTime || 0, '线路起播超时');
                         }
@@ -1224,6 +1244,62 @@ function updateQualityOptionResolutionSuffix() {
     if (autoOpt) autoOpt.textContent = `画质: 自动${select.value === 'auto' ? suffix : ''}`;
 }
 
+let probedGroupSources = [];
+let playerSourceProbeRunning = false;
+
+async function probePlayerSourcesForQuality() {
+    if (playerSourceProbeRunning || !Array.isArray(currentGroupSources) || currentGroupSources.length < 2) return;
+    playerSourceProbeRunning = true;
+    try {
+        const candidates = currentGroupSources.slice(0, 6);
+        const detailList = await Promise.all(candidates.map(async (src) => {
+            try {
+                const detail = await fetchDetailForSwitch(src.source_code, src.vod_id);
+                const eps = detail?.episodes || [];
+                if (eps.length === 0) return null;
+                const pickUrl = eps[currentEpisodeIndex] || eps[0];
+                return { src, pickUrl };
+            } catch {
+                return null;
+            }
+        }));
+        const valid = detailList.filter(Boolean);
+        if (valid.length === 0) return;
+
+        const probeUrl = window.ProxyAuth?.addAuthToProxyUrl
+            ? await window.ProxyAuth.addAuthToProxyUrl('/edge/probe')
+            : '/edge/probe';
+        const probeResp = await fetch(probeUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                candidates: valid.map(v => ({
+                    source_code: v.src.source_code,
+                    source_name: v.src.source_name,
+                    vod_id: v.src.vod_id,
+                    url: v.pickUrl
+                }))
+            })
+        });
+        if (!probeResp.ok) return;
+        const probeData = await probeResp.json();
+        probedGroupSources = (probeData.results || []).filter(r => r.ok);
+        populateQualitySelect(currentHls);
+    } catch {
+        // 忽略探测异常
+    } finally {
+        playerSourceProbeRunning = false;
+    }
+}
+
+function getResBadgeClass(resolution) {
+    const res = String(resolution || '').trim().toUpperCase();
+    if (res === '4K' || res === '2160P') return 'res-badge-4k';
+    if (res === '1080P') return 'res-badge-1080';
+    if (res === '720P') return 'res-badge-720';
+    return 'res-badge-sd';
+}
+
 function populateQualitySelect(hls) {
     const select = document.getElementById('qualitySelect');
     if (!select) return;
@@ -1239,11 +1315,28 @@ function populateQualitySelect(hls) {
                 bitrate: parseInt(lvl?.bitrate, 10) || 0
             }))
             .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate));
+        html += `<optgroup label="当前流多档位">`;
         sorted.forEach(item => {
             const label = item.height > 0 ? formatResolutionLabel(item.height) : `${Math.round(item.bitrate / 1000)}k`;
             html += `<option value="${item.idx}">清晰度: ${label}</option>`;
         });
+        html += `</optgroup>`;
     }
+
+    if (Array.isArray(probedGroupSources) && probedGroupSources.length > 0) {
+        const curParams = new URLSearchParams(window.location.search);
+        const curSrc = curParams.get('source') || '';
+        const curVid = curParams.get('id') || '';
+        html += `<optgroup label="切换同片清晰度源">`;
+        probedGroupSources.forEach(s => {
+            const isCur = String(s.source_code) === String(curSrc) && String(s.vod_id) === String(curVid);
+            const resText = s.resolution || '标清/未知';
+            const tail = isCur ? '当前' : `${s.ms}ms`;
+            html += `<option value="src::${escapePlayerHtml(s.source_code)}::${escapePlayerHtml(s.vod_id)}">${escapePlayerHtml(resText)} · ${escapePlayerHtml(s.source_name)} (${tail})</option>`;
+        });
+        html += `</optgroup>`;
+    }
+
     select.innerHTML = html;
     select.value = (savedPref === 'auto') ? 'auto' : 'highest';
     updateQualityOptionResolutionSuffix();
@@ -1251,6 +1344,20 @@ function populateQualitySelect(hls) {
 
 function onQualitySelectChange(val) {
     const select = document.getElementById('qualitySelect');
+    if (String(val || '').startsWith('src::')) {
+        const parts = String(val).split('::');
+        const sourceCode = parts[1] || '';
+        const vodId = parts[2] || '';
+        const curParams = new URLSearchParams(window.location.search);
+        const curSrc = curParams.get('source') || '';
+        const curVid = curParams.get('id') || '';
+        if (sourceCode && vodId && (sourceCode !== curSrc || vodId !== curVid)) {
+            const optText = select?.selectedOptions?.[0]?.textContent || sourceCode;
+            if (typeof showToast === 'function') showToast(`正在切换至 ${optText}...`, 'info');
+            switchToResource(sourceCode, vodId, false);
+        }
+        return;
+    }
     if (val === 'highest') {
         preferredQuality = 'highest';
         try { localStorage.setItem('preferredQuality', 'highest'); } catch {}
@@ -2346,7 +2453,7 @@ async function showSwitchResourceModal() {
         } catch {}
     }
 
-    // 4. 排序：当前播放源排第一，其余按可用性 > CORS 直连 > 清晰度 > 延迟排序
+    // 4. 排序：当前播放源排第一，其余按可用性 > 真实清晰度 > CORS 直连 > 延迟排序
     detailList.sort((a, b) => {
         const isCurA = String(a.entry.source_code) === String(currentSourceCode) && String(a.entry.vod_id) === String(currentVideoId);
         const isCurB = String(b.entry.source_code) === String(currentSourceCode) && String(b.entry.vod_id) === String(currentVideoId);
@@ -2359,8 +2466,8 @@ async function showSwitchResourceModal() {
         const okB = pB ? (pB.ok ? 1 : 0) : (b.firstUrl ? 1 : 0);
         if (okB !== okA) return okB - okA;
         if (pA && pB) {
-            if (pA.corsOk !== pB.corsOk) return pA.corsOk ? -1 : 1;
             if ((pB.resolutionRank || 0) !== (pA.resolutionRank || 0)) return (pB.resolutionRank || 0) - (pA.resolutionRank || 0);
+            if (pA.corsOk !== pB.corsOk) return pA.corsOk ? -1 : 1;
             return (pA.ms >= 0 ? pA.ms : 99999) - (pB.ms >= 0 ? pB.ms : 99999);
         }
         return a.apiMs - b.apiMs;
@@ -2375,27 +2482,27 @@ async function showSwitchResourceModal() {
 
         let statusBadge = '';
         if (!firstUrl) {
-            statusBadge = `<span class="text-[10px] px-1.5 py-0.5 rounded bg-red-500/80 text-white">❌ 无源</span>`;
+            statusBadge = `<span class="res-badge res-status-err">❌ 无源</span>`;
         } else if (probe) {
             if (probe.ok) {
-                const msColor = probe.ms <= 800 ? 'bg-emerald-500/85' : (probe.ms <= 1800 ? 'bg-amber-500/85' : 'bg-orange-500/85');
-                statusBadge = `<span class="text-[10px] px-1.5 py-0.5 rounded ${msColor} text-white">✅ ${probe.ms}ms</span>`;
+                const msCls = probe.ms <= 1200 ? 'res-status-ok' : 'res-status-slow';
+                statusBadge = `<span class="res-badge ${msCls}">✅ ${probe.ms}ms</span>`;
             } else {
-                statusBadge = `<span class="text-[10px] px-1.5 py-0.5 rounded bg-red-500/80 text-white">❌ ${escapePlayerHtml(probe.error || '不可用')}</span>`;
+                statusBadge = `<span class="res-badge res-status-err">❌ ${escapePlayerHtml(probe.error || '不可用')}</span>`;
             }
         } else {
-            statusBadge = `<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-600/85 text-white">${apiMs}ms</span>`;
+            statusBadge = `<span class="res-badge res-badge-sd">${apiMs}ms</span>`;
         }
 
         const resBadge = (probe && probe.ok && probe.resolution)
-            ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/90 text-black font-semibold">${escapePlayerHtml(probe.resolution)}</span>`
+            ? `<span class="res-badge ${getResBadgeClass(probe.resolution)}">${escapePlayerHtml(probe.resolution)}</span>`
             : '';
         const corsBadge = (probe && probe.ok)
-            ? `<span class="text-[10px] px-1 py-0.5 rounded ${probe.corsOk ? 'bg-white/15 text-emerald-300' : 'bg-amber-500/20 text-amber-300'}">${probe.corsOk ? '直连' : '代理'}</span>`
+            ? `<span class="text-[10px] px-1 py-0.5 rounded" style="background:${probe.corsOk ? 'rgba(16,185,129,0.2)' : 'rgba(245,158,11,0.2)'}; color:${probe.corsOk ? '#6ee7b7' : '#fcd34d'};">${probe.corsOk ? '直连' : '代理'}</span>`
             : '';
 
         html += `
-            <div class="relative group rounded-xl p-1.5 bg-white/5 border border-white/10 ${isCurrentSource ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer hover:border-cyan-400/60 hover:bg-white/10 transition-all'}"
+            <div class="relative group res-source-card p-1.5 ${isCurrentSource ? 'opacity-65 cursor-not-allowed' : 'cursor-pointer'}"
                  ${!isCurrentSource && firstUrl ? `onclick="switchToResource('${entry.source_code}', '${entry.vod_id}')"` : ''}>
                 <div class="aspect-[2/3] rounded-lg overflow-hidden bg-slate-800 relative">
                     <img src="${entry.vod_pic ? escapePlayerHtml(entry.vod_pic) : 'image/nomedia.png'}"
@@ -2407,8 +2514,8 @@ async function showSwitchResourceModal() {
                         ${resBadge}
                     </div>
                     ${isCurrentSource ? `
-                        <div class="absolute inset-0 bg-black/40 flex items-center justify-center">
-                            <span class="bg-cyan-500 text-black font-semibold rounded-lg px-2 py-0.5 text-xs">当前播放</span>
+                        <div class="absolute inset-0 flex items-center justify-center" style="background: rgba(0,0,0,0.45);">
+                            <span class="res-badge res-badge-1080" style="font-size:11px; padding:3px 8px;">当前播放</span>
                         </div>
                     ` : ''}
                 </div>
