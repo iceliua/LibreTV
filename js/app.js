@@ -19,8 +19,11 @@ let suppressNextSuggest = false;
 
 // 添加当前播放的集数索引
 let currentEpisodeIndex = 0;
-// 添加当前视频的所有集数
+// 添加当前视频的所有集数与标签
 let currentEpisodes = [];
+let currentEpisodeLabels = [];
+let currentVideoIsVariety = false;
+let varietyMainOnly = true;
 // 添加当前视频的标题
 let currentVideoTitle = '';
 // 全局变量用于倒序状态
@@ -1584,7 +1587,14 @@ async function smartPlayGroup() {
                 if (!resp.ok) return null;
                 const data = await resp.json();
                 if (!data || !Array.isArray(data.episodes) || data.episodes.length === 0) return null;
-                return { src, episodes: data.episodes, firstUrl: data.episodes[0], title: data.videoInfo?.title || src.vod_name || activeDetailGroup.title };
+                return {
+                    src,
+                    episodes: data.episodes,
+                    episodeLabels: Array.isArray(data.episodeLabels) ? data.episodeLabels : [],
+                    isVariety: Boolean(data.videoInfo?.isVariety),
+                    firstUrl: data.episodes[0],
+                    title: data.videoInfo?.title || src.vod_name || activeDetailGroup.title
+                };
             } catch {
                 return null;
             }
@@ -1631,6 +1641,8 @@ async function smartPlayGroup() {
         }
 
         currentEpisodes = chosen.episodes;
+        currentEpisodeLabels = chosen.episodeLabels || [];
+        currentVideoIsVariety = Boolean(chosen.isVariety);
         currentEpisodeIndex = 0;
         currentVideoTitle = chosen.title;
         saveGroupSourcesForPlayer(activeDetailGroup, chosen.title);
@@ -1717,13 +1729,40 @@ async function renderGroupDetailSource(srcIdx) {
             }
 
             currentEpisodes = data.episodes;
+            currentEpisodeLabels = Array.isArray(data.episodeLabels) ? data.episodeLabels : [];
+            currentVideoIsVariety = Boolean(
+                data.videoInfo?.isVariety || /综艺|真人秀|脱口秀|晚会/i.test(data.videoInfo?.type || group?.type || '')
+            );
+            const mainCount = currentVideoIsVariety
+                ? countVarietyMainEpisodes(currentEpisodes.length, currentEpisodeLabels)
+                : currentEpisodes.length;
+            const hasVarietyExtras = currentVideoIsVariety && mainCount > 0 && mainCount < currentEpisodes.length;
+            varietyMainOnly = hasVarietyExtras;
+            activeModalEpChunk = 0;
             currentEpisodeIndex = 0;
+
+            const countText = currentVideoIsVariety
+                ? (hasVarietyExtras ? `共 ${mainCount} 期正片 / ${currentEpisodes.length} 项` : `共 ${currentEpisodes.length} 期`)
+                : `共 ${currentEpisodes.length} 集`;
+
+            const varietyFilterHtml = hasVarietyExtras ? `
+                <div class="flex items-center gap-1" id="modalVarietyFilterBar">
+                    <button type="button" id="modalVarietyMainBtn" onclick="setModalVarietyFilter(true, '${src.source_code}', '${src.vod_id}')"
+                            class="px-2.5 py-1 rounded-lg text-xs border transition-colors ${varietyMainOnly ? 'bg-cyan-500 text-black border-cyan-400 font-semibold' : 'bg-white/10 text-gray-300 border-white/10 hover:bg-white/20'}">
+                        正片期 (${mainCount})
+                    </button>
+                    <button type="button" id="modalVarietyAllBtn" onclick="setModalVarietyFilter(false, '${src.source_code}', '${src.vod_id}')"
+                            class="px-2.5 py-1 rounded-lg text-xs border transition-colors ${!varietyMainOnly ? 'bg-cyan-500 text-black border-cyan-400 font-semibold' : 'bg-white/10 text-gray-300 border-white/10 hover:bg-white/20'}">
+                        全部 (${currentEpisodes.length})
+                    </button>
+                </div>
+            ` : '';
 
             modalContent.innerHTML = `
                 ${tabsHtml}
                 ${detailInfoHtml}
                 <div class="flex flex-wrap items-center justify-between mb-4 gap-2">
-                    <div class="flex items-center gap-2">
+                    <div class="flex flex-wrap items-center gap-2">
                         <button onclick="toggleEpisodeOrder('${src.source_code}', '${src.vod_id}')"
                                 class="px-3 py-1.5 bg-white/10 hover:bg-white/20 border border-white/10 rounded-lg text-sm transition-colors flex items-center gap-1">
                             <svg class="w-4 h-4 transform ${episodesReversed ? 'rotate-180' : ''}" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1731,7 +1770,8 @@ async function renderGroupDetailSource(srcIdx) {
                             </svg>
                             <span>${episodesReversed ? '正序排列' : '倒序排列'}</span>
                         </button>
-                        <span class="text-gray-400 text-sm">共 ${data.episodes.length} 集</span>
+                        ${varietyFilterHtml}
+                        <span class="text-gray-400 text-sm">${countText}</span>
                     </div>
                     <button onclick="copyLinks()" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-sm transition-colors">
                         复制链接
@@ -1741,6 +1781,7 @@ async function renderGroupDetailSource(srcIdx) {
                     ${renderEpisodes(displayTitle, src.source_code, src.vod_id)}
                 </div>
             `;
+            updateModalEpisodeGridLayout();
         } else {
             modalContent.innerHTML = `
                 ${tabsHtml}
@@ -1791,6 +1832,8 @@ function playVideo(url, vod_name, sourceCode, episodeIndex = 0, vodId = '') {
     try {
         localStorage.setItem('currentVideoTitle', vod_name || '未知视频');
         localStorage.setItem('currentEpisodes', JSON.stringify(currentEpisodes));
+        localStorage.setItem('currentEpisodeLabels', JSON.stringify(currentEpisodeLabels || []));
+        localStorage.setItem('currentVideoIsVariety', String(Boolean(currentVideoIsVariety)));
         localStorage.setItem('currentEpisodeIndex', episodeIndex);
         localStorage.setItem('currentSourceCode', sourceCode || '');
         localStorage.setItem('lastPlayTime', Date.now());
@@ -1909,28 +1952,109 @@ function toggleModalFavorite(sourceCode, vodId) {
 }
 window.toggleModalFavorite = toggleModalFavorite;
 
+function isVarietyExtraLabel(label) {
+    const text = String(label || '').trim();
+    if (!text) return false;
+    return /回顾|特辑|加更|花絮|纯享|衍生|未播|看点|番外|彩蛋|超前|先导|预告|片花|幕后|直拍|vlog|reaction|独家|陪看|抢先|企划|舞台|cut|合集|精编/i.test(text);
+}
+
+function formatEpisodeButtonLabel(realIndex, labels, isVariety) {
+    const raw = String((labels && labels[realIndex]) || '').trim();
+    if (isVariety) {
+        if (raw && !/^\d+$/.test(raw)) return raw;
+        if (/^\d+$/.test(raw)) return `第${parseInt(raw, 10)}期`;
+        return `第${realIndex + 1}期`;
+    }
+    if (!raw) return `${realIndex + 1}`;
+    const numMatch = raw.match(/^第?\s*0*(\d+)\s*集?$/);
+    if (numMatch) return String(parseInt(numMatch[1], 10));
+    return raw;
+}
+
+function countVarietyMainEpisodes(total, labels) {
+    let count = 0;
+    for (let i = 0; i < total; i++) {
+        if (!isVarietyExtraLabel(labels && labels[i])) count++;
+    }
+    return count;
+}
+
+function getVisibleEpisodeIndices(total, labels, isVariety, mainOnly, reversed) {
+    const ordered = [];
+    if (reversed) {
+        for (let i = total - 1; i >= 0; i--) ordered.push(i);
+    } else {
+        for (let i = 0; i < total; i++) ordered.push(i);
+    }
+    if (isVariety && mainOnly) {
+        const filtered = ordered.filter(i => !isVarietyExtraLabel(labels && labels[i]));
+        if (filtered.length > 0) return filtered;
+    }
+    return ordered;
+}
+
+function shouldUseWideEpisodeGrid(indices, labels, isVariety) {
+    if (isVariety) return true;
+    return indices.some(idx => formatEpisodeButtonLabel(idx, labels, isVariety).length > 5);
+}
+
+function updateModalEpisodeGridLayout() {
+    const grid = document.getElementById('episodesGrid');
+    if (!grid) return;
+    const indices = getVisibleEpisodeIndices(
+        currentEpisodes.length,
+        currentEpisodeLabels,
+        currentVideoIsVariety,
+        varietyMainOnly,
+        episodesReversed
+    );
+    const wide = shouldUseWideEpisodeGrid(indices, currentEpisodeLabels, currentVideoIsVariety);
+    grid.className = wide
+        ? 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2'
+        : 'grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2';
+}
+
+function setModalVarietyFilter(mainOnly, sourceCode, vodId) {
+    varietyMainOnly = Boolean(mainOnly);
+    activeModalEpChunk = 0;
+    const mainBtn = document.getElementById('modalVarietyMainBtn');
+    const allBtn = document.getElementById('modalVarietyAllBtn');
+    const activeCls = 'px-2.5 py-1 rounded-lg text-xs border transition-colors bg-cyan-500 text-black border-cyan-400 font-semibold';
+    const inactiveCls = 'px-2.5 py-1 rounded-lg text-xs border transition-colors bg-white/10 text-gray-300 border-white/10 hover:bg-white/20';
+    if (mainBtn) mainBtn.className = varietyMainOnly ? activeCls : inactiveCls;
+    if (allBtn) allBtn.className = !varietyMainOnly ? activeCls : inactiveCls;
+    const episodesGrid = document.getElementById('episodesGrid');
+    if (episodesGrid) {
+        episodesGrid.innerHTML = renderEpisodes(currentVideoTitle, sourceCode, vodId);
+        updateModalEpisodeGridLayout();
+    }
+}
+window.setModalVarietyFilter = setModalVarietyFilter;
+
 function renderEpisodes(vodName, sourceCode, vodId) {
-    const total = currentEpisodes.length;
-    const useChunks = total > MODAL_EP_CHUNK_SIZE;
-    const chunks = useChunks ? computeEpisodeChunks(total, MODAL_EP_CHUNK_SIZE) : [];
+    const allVisible = getVisibleEpisodeIndices(
+        currentEpisodes.length,
+        currentEpisodeLabels,
+        currentVideoIsVariety,
+        varietyMainOnly,
+        episodesReversed
+    );
+    const visibleTotal = allVisible.length;
+    const useChunks = visibleTotal > MODAL_EP_CHUNK_SIZE;
+    const chunks = useChunks ? computeEpisodeChunks(visibleTotal, MODAL_EP_CHUNK_SIZE) : [];
     if (activeModalEpChunk >= chunks.length) activeModalEpChunk = 0;
 
-    let sliceIndices = [];
-    if (episodesReversed) {
-        for (let i = total - 1; i >= 0; i--) sliceIndices.push(i);
-    } else {
-        for (let i = 0; i < total; i++) sliceIndices.push(i);
-    }
-
+    let sliceIndices = allVisible;
     if (useChunks) {
         const chunk = chunks[activeModalEpChunk];
-        sliceIndices = sliceIndices.slice(chunk.start, chunk.end);
+        sliceIndices = allVisible.slice(chunk.start, chunk.end);
     }
 
+    const safeJsTitle = vodName.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
     const chunkTabs = useChunks ? `
         <div class="col-span-full flex flex-wrap gap-1.5 mb-2">
             ${chunks.map((c, idx) => `
-                <button type="button" onclick="activeModalEpChunk=${idx}; document.getElementById('episodesGrid').innerHTML=renderEpisodes('${vodName.replace(/'/g, "\\'")}', '${sourceCode}', '${vodId}');"
+                <button type="button" onclick="activeModalEpChunk=${idx}; document.getElementById('episodesGrid').innerHTML=renderEpisodes('${safeJsTitle}', '${sourceCode}', '${vodId}'); updateModalEpisodeGridLayout();"
                         class="px-2.5 py-1 rounded text-xs ${idx === activeModalEpChunk ? 'bg-cyan-500 text-black font-semibold' : 'bg-white/10 text-gray-300 hover:bg-white/20'}">
                     ${c.label}
                 </button>
@@ -1940,10 +2064,13 @@ function renderEpisodes(vodName, sourceCode, vodId) {
 
     const btns = sliceIndices.map(realIndex => {
         const episode = currentEpisodes[realIndex];
+        const label = formatEpisodeButtonLabel(realIndex, currentEpisodeLabels, currentVideoIsVariety);
+        const safeLabel = escapeHtmlStr(label);
         return `
             <button id="episode-${realIndex}" onclick="playVideo('${episode}','${vodName.replace(/"/g, '&quot;')}', '${sourceCode}', ${realIndex}, '${vodId}')" 
-                    class="px-4 py-2 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors text-center episode-btn">
-                ${realIndex + 1}
+                    title="${safeLabel}"
+                    class="px-3 py-2 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors text-center text-xs sm:text-sm truncate episode-btn">
+                ${safeLabel}
             </button>
         `;
     }).join('');
@@ -1969,6 +2096,7 @@ function toggleEpisodeOrder(sourceCode, vodId) {
     const episodesGrid = document.getElementById('episodesGrid');
     if (episodesGrid) {
         episodesGrid.innerHTML = renderEpisodes(currentVideoTitle, sourceCode, vodId);
+        updateModalEpisodeGridLayout();
     }
 
     // 更新按钮文本和箭头方向

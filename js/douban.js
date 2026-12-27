@@ -16,9 +16,10 @@ function loadUserTags() {
         const savedMovieTags = localStorage.getItem('userMovieTags');
         const savedTvTags = localStorage.getItem('userTvTags');
         
-        // 如果本地存储中有标签数据，则使用它
+        // 如果本地存储中有标签数据，则使用它（过滤已移除的误分类电影标签 日综）
         if (savedMovieTags) {
-            movieTags = JSON.parse(savedMovieTags);
+            const parsed = JSON.parse(savedMovieTags);
+            movieTags = Array.isArray(parsed) ? parsed.filter(t => t !== '日综') : [...defaultMovieTags];
         } else {
             // 否则使用默认标签
             movieTags = [...defaultMovieTags];

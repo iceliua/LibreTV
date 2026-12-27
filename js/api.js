@@ -3,6 +3,57 @@ const DETAIL_CACHE_TTL_MS = 5 * 60 * 1000;
 const apiDetailCache = new Map();
 const apiDetailInFlight = new Map();
 
+// 解析 vod_play_url，保留集数/期数标签并优先选取含 .m3u8 的线路
+function parseVodPlayUrlEntries(rawPlayUrl) {
+    const text = String(rawPlayUrl || '').trim();
+    if (!text) return { episodes: [], episodeLabels: [] };
+
+    const sources = text.split('$$$').map(s => s.trim()).filter(Boolean);
+    const parsedSources = sources.map(srcText => {
+        const entries = [];
+        const parts = srcText.split('#').map(p => p.trim()).filter(Boolean);
+        for (const seg of parts) {
+            const dollarIdx = seg.indexOf('$');
+            if (dollarIdx >= 0) {
+                const label = seg.slice(0, dollarIdx).trim();
+                const playUrl = seg.slice(dollarIdx + 1).trim();
+                if (/^https?:\/\//i.test(playUrl)) {
+                    entries.push({ label, url: playUrl });
+                }
+            } else if (/^https?:\/\//i.test(seg)) {
+                entries.push({ label: '', url: seg });
+            }
+        }
+        return entries;
+    }).filter(list => list.length > 0);
+
+    if (parsedSources.length === 0) {
+        return { episodes: [], episodeLabels: [] };
+    }
+
+    const chosen = parsedSources.find(list => list.some(e => /\.m3u8(\?|$)/i.test(e.url))) || parsedSources[0];
+    return {
+        episodes: chosen.map(e => e.url),
+        episodeLabels: chosen.map(e => e.label || '')
+    };
+}
+
+// 识别综艺节目（基于分类名或期数/日期/特辑等标签特征）
+function detectIsVariety(videoDetail, episodeLabels) {
+    const typeName = String(videoDetail?.type_name || '');
+    if (/综艺|真人秀|晚会|脱口秀|日综|韩综|港台综艺|大陆综艺|欧美综艺/i.test(typeName)) {
+        return true;
+    }
+    if (Array.isArray(episodeLabels) && episodeLabels.length >= 2) {
+        const varietyLabelRe = /期|先导|特辑|加更|花絮|纯享|衍生|未播|看点|番外|20\d{6}/;
+        const hitCount = episodeLabels.filter(lbl => varietyLabelRe.test(String(lbl || ''))).length;
+        if (hitCount / episodeLabels.length >= 0.2) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // 改进的API请求处理函数
 async function handleApiRequest(url) {
     const customApi = url.searchParams.get('customApi') || '';
@@ -132,69 +183,70 @@ async function handleApiRequest(url) {
                     ? `${customApi}${API_CONFIG.detail.path}${id}`
                     : `${API_SITES[sourceCode].api}${API_CONFIG.detail.path}${id}`;
 
-                // 添加超时处理
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 8000);
+                const fetchDetailJson = async (targetUrl) => {
+                    const controller = new AbortController();
+                    const timeoutId = setTimeout(() => controller.abort(), 11000);
+                    try {
+                        const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ?
+                            await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(targetUrl)) :
+                            PROXY_URL + encodeURIComponent(targetUrl);
+
+                        const response = await fetch(proxiedUrl, {
+                            headers: API_CONFIG.detail.headers,
+                            signal: controller.signal
+                        });
+                        clearTimeout(timeoutId);
+                        if (!response.ok) {
+                            throw new Error(`详情请求失败: ${response.status}`);
+                        }
+                        return await response.json();
+                    } catch (err) {
+                        clearTimeout(timeoutId);
+                        throw err;
+                    }
+                };
 
                 try {
-                    // 添加鉴权参数到代理URL
-                    const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ?
-                        await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(detailUrl)) :
-                        PROXY_URL + encodeURIComponent(detailUrl);
-
-                    const response = await fetch(proxiedUrl, {
-                        headers: API_CONFIG.detail.headers,
-                        signal: controller.signal
-                    });
-
-                    clearTimeout(timeoutId);
-
-                    if (!response.ok) {
-                        throw new Error(`详情请求失败: ${response.status}`);
+                    let data = null;
+                    let usedDetailUrl = detailUrl;
+                    try {
+                        data = await fetchDetailJson(detailUrl);
+                    } catch (firstErr) {
+                        if (sourceCode !== 'custom') throw firstErr;
                     }
 
-                    // 解析JSON
-                    const data = await response.json();
+                    // 自定义源主参数失败或为空时，自动回退 ?ac=detail&ids= 重试一次
+                    if (sourceCode === 'custom' && (!data || !Array.isArray(data.list) || data.list.length === 0)) {
+                        const fallbackDetailUrl = `${customApi}?ac=detail&ids=${encodeURIComponent(id)}`;
+                        usedDetailUrl = fallbackDetailUrl;
+                        data = await fetchDetailJson(fallbackDetailUrl);
+                    }
 
                     // 检查返回的数据是否有效
                     if (!data || !data.list || !Array.isArray(data.list) || data.list.length === 0) {
                         throw new Error('获取到的详情内容无效');
                     }
 
-                    // 获取第一个匹配的视频详情
-                    const videoDetail = data.list[0];
+                    // 优先按 vod_id 精确匹配，避免部分采集站返回多条或错序
+                    const videoDetail = data.list.find(item => String(item?.vod_id) === String(id)) || data.list[0];
 
-                    // 提取播放地址
-                    let episodes = [];
-
-                    if (videoDetail.vod_play_url) {
-                        // 分割不同播放源
-                        const playSources = videoDetail.vod_play_url.split('$$$');
-
-                        // 提取第一个播放源的集数（通常为主要源）
-                        if (playSources.length > 0) {
-                            const mainSource = playSources[0];
-                            const episodeList = mainSource.split('#');
-
-                            // 从每个集数中提取URL
-                            episodes = episodeList.map(ep => {
-                                const parts = ep.split('$');
-                                // 返回URL部分(通常是第二部分，如果有的话)
-                                return parts.length > 1 ? parts[1] : '';
-                            }).filter(url => url && (url.startsWith('http://') || url.startsWith('https://')));
-                        }
-                    }
+                    // 提取播放地址与标签
+                    let { episodes, episodeLabels } = parseVodPlayUrlEntries(videoDetail.vod_play_url);
 
                     // 如果没有找到播放地址，尝试使用正则表达式查找m3u8链接
                     if (episodes.length === 0 && videoDetail.vod_content) {
                         const matches = videoDetail.vod_content.match(M3U8_PATTERN) || [];
                         episodes = matches.map(link => link.replace(/^\$/, ''));
+                        episodeLabels = episodes.map(() => '');
                     }
+
+                    const isVariety = detectIsVariety(videoDetail, episodeLabels);
 
                     return JSON.stringify({
                         code: 200,
                         episodes: episodes,
-                        detailUrl: detailUrl,
+                        episodeLabels: episodeLabels,
+                        detailUrl: usedDetailUrl,
                         videoInfo: {
                             title: videoDetail.vod_name,
                             cover: videoDetail.vod_pic,
@@ -205,13 +257,13 @@ async function handleApiRequest(url) {
                             director: videoDetail.vod_director,
                             actor: videoDetail.vod_actor,
                             remarks: videoDetail.vod_remarks,
+                            isVariety: isVariety,
                             // 添加源信息
                             source_name: sourceCode === 'custom' ? '自定义源' : API_SITES[sourceCode].name,
                             source_code: sourceCode
                         }
                     });
                 } catch (fetchError) {
-                    clearTimeout(timeoutId);
                     throw fetchError;
                 }
             })();
@@ -274,17 +326,23 @@ async function handleCustomApiSpecialDetail(id, customApi) {
         // 获取HTML内容
         const html = await response.text();
         
-        // 使用通用模式提取m3u8链接
-        const generalPattern = /\$(https?:\/\/[^"'\s]+?\.m3u8)/g;
-        let matches = html.match(generalPattern) || [];
-        
-        // 处理链接
-        matches = matches.map(link => {
-            link = link.substring(1, link.length);
+        // 使用通用模式提取 m3u8 链接及前导集数/期数标签
+        const labeledPattern = /([^"'#<>\r\n]{0,40})\$(https?:\/\/[^"'\s]+?\.m3u8)/g;
+        const episodes = [];
+        const episodeLabels = [];
+        const seenUrls = new Set();
+        let match;
+        while ((match = labeledPattern.exec(html)) !== null) {
+            const rawLabel = (match[1] || '').replace(/^[#$\s]+/, '').trim();
+            let link = match[2];
             const parenIndex = link.indexOf('(');
-            return parenIndex > 0 ? link.substring(0, parenIndex) : link;
-        });
-        
+            if (parenIndex > 0) link = link.substring(0, parenIndex);
+            if (seenUrls.has(link)) continue;
+            seenUrls.add(link);
+            episodes.push(link);
+            episodeLabels.push(rawLabel);
+        }
+
         // 提取基本信息
         const titleMatch = html.match(/<h1[^>]*>([^<]+)<\/h1>/);
         const titleText = titleMatch ? titleMatch[1].trim() : '';
@@ -294,11 +352,13 @@ async function handleCustomApiSpecialDetail(id, customApi) {
         
         return JSON.stringify({
             code: 200,
-            episodes: matches,
+            episodes: episodes,
+            episodeLabels: episodeLabels,
             detailUrl: detailUrl,
             videoInfo: {
                 title: titleText,
                 desc: descText,
+                isVariety: detectIsVariety({ type_name: '' }, episodeLabels),
                 source_name: '自定义源',
                 source_code: 'custom'
             }
@@ -341,28 +401,35 @@ async function handleSpecialSourceDetail(id, sourceCode) {
         // 获取HTML内容
         const html = await response.text();
         
-        // 根据不同源类型使用不同的正则表达式
-        let matches = [];
-        
+        // 根据不同源类型提取 m3u8 链接及前导集数/期数标签
+        const extractLabeledMatches = (pattern) => {
+            const urls = [];
+            const labels = [];
+            const seen = new Set();
+            let m;
+            while ((m = pattern.exec(html)) !== null) {
+                const rawLabel = (m[1] || '').replace(/^[#$\s]+/, '').trim();
+                let link = m[2];
+                const parenIndex = link.indexOf('(');
+                if (parenIndex > 0) link = link.substring(0, parenIndex);
+                if (seen.has(link)) continue;
+                seen.add(link);
+                urls.push(link);
+                labels.push(rawLabel);
+            }
+            return { urls, labels };
+        };
+
+        let extracted = { urls: [], labels: [] };
         if (sourceCode === 'ffzy') {
             // 非凡影视使用特定的正则表达式
-            const ffzyPattern = /\$(https?:\/\/[^"'\s]+?\/\d{8}\/\d+_[a-f0-9]+\/index\.m3u8)/g;
-            matches = html.match(ffzyPattern) || [];
+            const ffzyPattern = /([^"'#<>\r\n]{0,40})\$(https?:\/\/[^"'\s]+?\/\d{8}\/\d+_[a-f0-9]+\/index\.m3u8)/g;
+            extracted = extractLabeledMatches(ffzyPattern);
         }
-        
-        // 如果没有找到链接或者是其他源类型，尝试一个更通用的模式
-        if (matches.length === 0) {
-            const generalPattern = /\$(https?:\/\/[^"'\s]+?\.m3u8)/g;
-            matches = html.match(generalPattern) || [];
+        if (extracted.urls.length === 0) {
+            const generalPattern = /([^"'#<>\r\n]{0,40})\$(https?:\/\/[^"'\s]+?\.m3u8)/g;
+            extracted = extractLabeledMatches(generalPattern);
         }
-        // 去重处理，避免一个播放源多集显示
-        matches = [...new Set(matches)];
-        // 处理链接
-        matches = matches.map(link => {
-            link = link.substring(1, link.length);
-            const parenIndex = link.indexOf('(');
-            return parenIndex > 0 ? link.substring(0, parenIndex) : link;
-        });
         
         // 提取可能存在的标题、简介等基本信息
         const titleMatch = html.match(/<h1[^>]*>([^<]+)<\/h1>/);
@@ -373,11 +440,13 @@ async function handleSpecialSourceDetail(id, sourceCode) {
         
         return JSON.stringify({
             code: 200,
-            episodes: matches,
+            episodes: extracted.urls,
+            episodeLabels: extracted.labels,
             detailUrl: detailUrl,
             videoInfo: {
                 title: titleText,
                 desc: descText,
+                isVariety: detectIsVariety({ type_name: '' }, extracted.labels),
                 source_name: API_SITES[sourceCode].name,
                 source_code: sourceCode
             }

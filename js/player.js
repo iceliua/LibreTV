@@ -83,6 +83,9 @@ let currentEpisodeIndex = 0;
 let art = null; // 用于 ArtPlayer 实例
 let currentHls = null; // 跟踪当前HLS实例
 let currentEpisodes = [];
+let currentEpisodeLabels = [];
+let currentVideoIsVariety = false;
+let varietyMainOnly = false;
 let episodesReversed = false;
 let autoplayEnabled = true; // 默认开启自动连播
 let videoHasEnded = false; // 跟踪视频是否已经自然结束
@@ -377,9 +380,27 @@ function initializePageContent() {
         // 更新当前索引为验证过的值
         currentEpisodeIndex = index;
 
+        try {
+            const savedLabels = JSON.parse(localStorage.getItem('currentEpisodeLabels') || '[]');
+            currentEpisodeLabels = (Array.isArray(savedLabels) && savedLabels.length === currentEpisodes.length) ? savedLabels : [];
+        } catch {
+            currentEpisodeLabels = [];
+        }
+        currentVideoIsVariety = localStorage.getItem('currentVideoIsVariety') === 'true';
+        if (currentVideoIsVariety && currentEpisodes.length > 0) {
+            const mainCount = countVarietyMainEpisodes(currentEpisodes.length, currentEpisodeLabels);
+            const hasExtras = mainCount > 0 && mainCount < currentEpisodes.length;
+            varietyMainOnly = hasExtras && !isVarietyExtraLabel(currentEpisodeLabels[currentEpisodeIndex]);
+        } else {
+            varietyMainOnly = false;
+        }
+
         episodesReversed = localStorage.getItem('episodesReversed') === 'true';
     } catch (e) {
         currentEpisodes = [];
+        currentEpisodeLabels = [];
+        currentVideoIsVariety = false;
+        varietyMainOnly = false;
         currentEpisodeIndex = 0;
         episodesReversed = false;
     }
@@ -1127,11 +1148,54 @@ function cycleAspectRatio() {
 }
 window.cycleAspectRatio = cycleAspectRatio;
 
+function isVarietyExtraLabel(label) {
+    const text = String(label || '').trim();
+    if (!text) return false;
+    return /回顾|特辑|加更|花絮|纯享|衍生|未播|看点|番外|彩蛋|超前|先导|预告|片花|幕后|直拍|vlog|reaction|独家|陪看|抢先|企划|舞台|cut|合集|精编/i.test(text);
+}
+
+function formatEpisodeButtonLabel(realIndex, labels, isVariety) {
+    const raw = String((labels && labels[realIndex]) || '').trim();
+    if (isVariety) {
+        if (raw && !/^\d+$/.test(raw)) return raw;
+        if (/^\d+$/.test(raw)) return `第${parseInt(raw, 10)}期`;
+        return `第${realIndex + 1}期`;
+    }
+    if (!raw) return `${realIndex + 1}`;
+    const numMatch = raw.match(/^第?\s*0*(\d+)\s*集?$/);
+    if (numMatch) return String(parseInt(numMatch[1], 10));
+    return raw;
+}
+
+function countVarietyMainEpisodes(total, labels) {
+    let count = 0;
+    for (let i = 0; i < total; i++) {
+        if (!isVarietyExtraLabel(labels && labels[i])) count++;
+    }
+    return count;
+}
+
+function setPlayerVarietyFilter(mainOnly) {
+    varietyMainOnly = Boolean(mainOnly);
+    activePlayerChunk = -1;
+    renderEpisodes();
+}
+window.setPlayerVarietyFilter = setPlayerVarietyFilter;
+
 function updateEpisodeInfo() {
+    const el = document.getElementById('episodeInfo');
+    if (!el) return;
     if (currentEpisodes.length > 0) {
-        document.getElementById('episodeInfo').textContent = `第 ${currentEpisodeIndex + 1}/${currentEpisodes.length} 集`;
+        if (currentVideoIsVariety) {
+            const label = formatEpisodeButtonLabel(currentEpisodeIndex, currentEpisodeLabels, true);
+            el.textContent = label
+                ? `${label} (${currentEpisodeIndex + 1}/${currentEpisodes.length})`
+                : `第 ${currentEpisodeIndex + 1}/${currentEpisodes.length} 期`;
+        } else {
+            el.textContent = `第 ${currentEpisodeIndex + 1}/${currentEpisodes.length} 集`;
+        }
     } else {
-        document.getElementById('episodeInfo').textContent = '无集数信息';
+        el.textContent = '无集数信息';
     }
     updateFavoriteButtonUI();
 }
@@ -1171,25 +1235,53 @@ let activePlayerChunk = -1;
 function renderEpisodes(forceChunk = null) {
     const episodesList = document.getElementById('episodesList');
     const chunkTabsEl = document.getElementById('episodeChunkTabs');
+    const filterBarEl = document.getElementById('episodeFilterBar');
     if (!episodesList) return;
 
     if (!currentEpisodes || currentEpisodes.length === 0) {
         episodesList.innerHTML = '<div class="col-span-full text-center text-gray-400 py-8">没有可用的集数</div>';
         if (chunkTabsEl) chunkTabsEl.classList.add('hidden');
+        if (filterBarEl) filterBarEl.classList.add('hidden');
         return;
     }
 
     const total = currentEpisodes.length;
-    const allIndices = [];
-    if (episodesReversed) {
-        for (let i = total - 1; i >= 0; i--) allIndices.push(i);
-    } else {
-        for (let i = 0; i < total; i++) allIndices.push(i);
+    const mainCount = currentVideoIsVariety ? countVarietyMainEpisodes(total, currentEpisodeLabels) : total;
+    const hasVarietyExtras = currentVideoIsVariety && mainCount > 0 && mainCount < total;
+
+    if (filterBarEl) {
+        if (hasVarietyExtras) {
+            const activeCls = 'px-2.5 py-1 rounded-lg text-xs border transition-colors bg-cyan-500 text-black border-cyan-400 font-semibold';
+            const inactiveCls = 'px-2.5 py-1 rounded-lg text-xs border transition-colors bg-white/10 text-gray-300 border-white/10 hover:bg-white/20';
+            filterBarEl.innerHTML = `
+                <button type="button" onclick="setPlayerVarietyFilter(true)" class="${varietyMainOnly ? activeCls : inactiveCls}">正片期 (${mainCount})</button>
+                <button type="button" onclick="setPlayerVarietyFilter(false)" class="${!varietyMainOnly ? activeCls : inactiveCls}">全部 (${total})</button>
+                <span class="text-xs text-gray-400 ml-1">${varietyMainOnly ? `当前显示 ${mainCount} 期正片` : `共 ${total} 项（含特辑/花絮/加更）`}</span>
+            `;
+            filterBarEl.classList.remove('hidden');
+        } else {
+            filterBarEl.classList.add('hidden');
+            filterBarEl.innerHTML = '';
+        }
     }
 
+    const orderedAll = [];
+    if (episodesReversed) {
+        for (let i = total - 1; i >= 0; i--) orderedAll.push(i);
+    } else {
+        for (let i = 0; i < total; i++) orderedAll.push(i);
+    }
+
+    let allIndices = orderedAll;
+    if (hasVarietyExtras && varietyMainOnly) {
+        const filtered = orderedAll.filter(i => !isVarietyExtraLabel(currentEpisodeLabels[i]) || i === currentEpisodeIndex);
+        if (filtered.length > 0) allIndices = filtered;
+    }
+
+    const visibleTotal = allIndices.length;
     let displayIndices = allIndices;
-    if (total > PLAYER_EP_CHUNK_SIZE) {
-        const chunkCount = Math.ceil(total / PLAYER_EP_CHUNK_SIZE);
+    if (visibleTotal > PLAYER_EP_CHUNK_SIZE) {
+        const chunkCount = Math.ceil(visibleTotal / PLAYER_EP_CHUNK_SIZE);
         if (forceChunk !== null && forceChunk >= 0 && forceChunk < chunkCount) {
             activePlayerChunk = forceChunk;
         } else if (activePlayerChunk < 0 || activePlayerChunk >= chunkCount) {
@@ -1197,15 +1289,15 @@ function renderEpisodes(forceChunk = null) {
             activePlayerChunk = posOfCurrent >= 0 ? Math.floor(posOfCurrent / PLAYER_EP_CHUNK_SIZE) : 0;
         }
         const start = activePlayerChunk * PLAYER_EP_CHUNK_SIZE;
-        const end = Math.min(total, start + PLAYER_EP_CHUNK_SIZE);
+        const end = Math.min(visibleTotal, start + PLAYER_EP_CHUNK_SIZE);
         displayIndices = allIndices.slice(start, end);
 
         if (chunkTabsEl) {
             let tabsHtml = '';
             for (let c = 0; c < chunkCount; c++) {
                 const s = c * PLAYER_EP_CHUNK_SIZE;
-                const e = Math.min(total, s + PLAYER_EP_CHUNK_SIZE);
-                const label = episodesReversed ? `${total - s}-${total - e + 1}` : `${s + 1}-${e}`;
+                const e = Math.min(visibleTotal, s + PLAYER_EP_CHUNK_SIZE);
+                const label = `${s + 1}-${e}`;
                 tabsHtml += `<button type="button" onclick="renderEpisodes(${c})" class="px-2.5 py-1 rounded-lg text-xs transition-colors ${c === activePlayerChunk ? 'bg-cyan-500 text-black font-semibold' : 'bg-white/10 text-gray-300 hover:bg-white/20'}">${label}</button>`;
             }
             chunkTabsEl.innerHTML = tabsHtml;
@@ -1217,14 +1309,25 @@ function renderEpisodes(forceChunk = null) {
         activePlayerChunk = -1;
     }
 
+    const wide = currentVideoIsVariety || displayIndices.some(idx => formatEpisodeButtonLabel(idx, currentEpisodeLabels, currentVideoIsVariety).length > 5);
+    episodesList.className = wide
+        ? 'grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2'
+        : 'grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2';
+
+    const escapeBtn = (s) => String(s == null ? '' : s)
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
     let html = '';
     displayIndices.forEach(realIndex => {
         const isActive = realIndex === currentEpisodeIndex;
+        const label = formatEpisodeButtonLabel(realIndex, currentEpisodeLabels, currentVideoIsVariety);
+        const safeLabel = escapeBtn(label);
         html += `
             <button id="episode-${realIndex}" 
                     onclick="playEpisode(${realIndex})" 
-                    class="px-4 py-2 ${isActive ? 'episode-active' : '!bg-[#222] hover:!bg-[#333] hover:!shadow-none'} !border ${isActive ? '!border-blue-500' : '!border-[#333]'} rounded-lg transition-colors text-center episode-btn">
-                ${realIndex + 1}
+                    title="${safeLabel}"
+                    class="px-3 py-2 ${isActive ? 'episode-active' : '!bg-[#222] hover:!bg-[#333] hover:!shadow-none'} !border ${isActive ? '!border-blue-500' : '!border-[#333]'} rounded-lg transition-colors text-center text-xs sm:text-sm truncate episode-btn">
+                ${safeLabel}
             </button>
         `;
     });
@@ -2213,14 +2316,26 @@ async function switchToResource(sourceKey, vodId, isAuto = false) {
 
         window.isSwitchingVideo = true;
         currentEpisodes = data.episodes;
+        currentEpisodeLabels = Array.isArray(data.episodeLabels) ? data.episodeLabels : [];
+        currentVideoIsVariety = Boolean(data.videoInfo?.isVariety);
         currentEpisodeIndex = targetIndex;
         currentVideoUrl = targetUrl;
         currentVideoTitle = nextTitle;
         videoHasEnded = false;
 
+        if (currentVideoIsVariety) {
+            const mainCount = countVarietyMainEpisodes(currentEpisodes.length, currentEpisodeLabels);
+            varietyMainOnly = mainCount > 0 && mainCount < currentEpisodes.length && !isVarietyExtraLabel(currentEpisodeLabels[targetIndex]);
+        } else {
+            varietyMainOnly = false;
+        }
+        activePlayerChunk = -1;
+
         try {
             localStorage.setItem('currentVideoTitle', currentVideoTitle);
             localStorage.setItem('currentEpisodes', JSON.stringify(currentEpisodes));
+            localStorage.setItem('currentEpisodeLabels', JSON.stringify(currentEpisodeLabels));
+            localStorage.setItem('currentVideoIsVariety', String(currentVideoIsVariety));
             localStorage.setItem('currentEpisodeIndex', targetIndex);
             localStorage.setItem('currentSourceCode', sourceKey);
             localStorage.setItem('lastPlayTime', Date.now());
