@@ -430,3 +430,583 @@ test('adult content filter defaults ON, supports per-request override, and honor
     assert.equal(locked1.headers.get('X-Adapter-Filter-Adult'), '1');
     assert.equal((await locked1.json()).list.length, 1);
 });
+
+test('quark adapter auto-mounts via QUARK_COOKIE, sorts folder episodes, proxies 4K HLS & raw fallback without leaking cookie', async () => {
+    const cookie = '__pus=secret_quark_cookie_123';
+    const seenHeaders = [];
+    const seenUrls = [];
+
+    globalThis.fetch = async (url, opts = {}) => {
+        const u = String(url);
+        const h = new Headers(opts.headers || {});
+        seenUrls.push(u);
+        seenHeaders.push({ url: u, cookie: h.get('cookie'), referer: h.get('referer'), range: h.get('range') });
+
+        if (u.includes('/file/search?')) {
+            return new Response(JSON.stringify({
+                metadata: { _total: 2 },
+                data: {
+                    list: [
+                        { fid: 'dir1', file_name: '三体 4K合集', dir: true, file_type: 0 },
+                        { fid: 'vid1', file_name: '流浪地球2.2160p.Remux.mkv', dir: false, file_type: 1, obj_category: 'video', size: 12 * 1024 ** 3 },
+                        { fid: 'doc1', file_name: '字幕说明.txt', dir: false, file_type: 1, obj_category: 'doc', size: 1024 }
+                    ]
+                }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+
+        if (u.includes('/file/sort?')) {
+            return new Response(JSON.stringify({
+                data: {
+                    list: [
+                        { fid: 'ep10', file_name: '第10集.mp4', dir: false, file_type: 1, obj_category: 'video', size: 2e9 },
+                        { fid: 'ep2', file_name: '第2集.mp4', dir: false, file_type: 1, obj_category: 'video', size: 2e9 },
+                        { fid: 'ep1', file_name: '第1集.mp4', dir: false, file_type: 1, obj_category: 'video', size: 2e9 }
+                    ]
+                }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+
+        if (u.includes('/file/v2/play?')) {
+            const body = JSON.parse(opts.body || '{}');
+            if (body.fid === 'ep1') {
+                return new Response(JSON.stringify({
+                    data: {
+                        video_list: [
+                            { resolution: 'high', video_info: { url: 'https://qcdn.example/high.m3u8' } },
+                            { resolution: '4k', video_info: { url: 'https://qcdn.example/4k.m3u8' } }
+                        ]
+                    }
+                }), { headers: { 'content-type': 'application/json' } });
+            }
+            // ep2 simulates un-transcoded file -> fallback to raw download
+            return new Response(JSON.stringify({ data: { video_list: [] } }), { headers: { 'content-type': 'application/json' } });
+        }
+
+        if (u.includes('/file/download?')) {
+            const body = JSON.parse(opts.body || '{}');
+            return new Response(JSON.stringify({
+                data: [{ fid: body.fids[0], download_url: `https://qdl.example/raw/${body.fids[0]}.mp4` }]
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+
+        if (u === 'https://qcdn.example/4k.m3u8') {
+            return new Response('#EXTM3U\n#EXTINF:6.0,\nseg0.ts\n', {
+                headers: { 'content-type': 'application/vnd.apple.mpegurl' }
+            });
+        }
+
+        if (u.startsWith('https://qdl.example/raw/')) {
+            return new Response('FAKE_MP4_BYTES', {
+                status: 206,
+                headers: {
+                    'content-type': 'video/mp4',
+                    'content-length': '14',
+                    'content-range': 'bytes 0-13/1000',
+                    'accept-ranges': 'bytes'
+                }
+            });
+        }
+
+        if (u === 'https://qcdn.example/seg0.ts') {
+            return new Response('TSDATA', { headers: { 'content-type': 'video/mp2t' } });
+        }
+
+        return new Response('not found', { status: 404 });
+    };
+
+    const env = {
+        AUTH_TOKEN: 'tok_quark',
+        STREAM_SECRET: 'sec_quark',
+        QUARK_COOKIE: cookie,
+        QUARK_PLAY_MODE: 'auto'
+    };
+
+    // 1. /health lists quark & default without leaking QUARK_COOKIE
+    const healthRaw = await (await worker.fetch(new Request('https://adapter.example/health'), env)).text();
+    const health = JSON.parse(healthRaw);
+    assert.ok(health.sources.includes('quark'));
+    assert.ok(health.sources.includes('default'));
+    assert.ok(!healthRaw.includes(cookie));
+
+    // 2. Search returns folder + video (filters out doc), formats quality & size remarks
+    const searchRes = await worker.fetch(new Request('https://adapter.example/t/tok_quark/s/quark?ac=videolist&wd=三体'), env);
+    assert.equal(searchRes.status, 200);
+    const searchData = await searchRes.json();
+    assertLibreTvCompatible(searchData);
+    assert.equal(searchData.list.length, 2);
+    assert.equal(searchData.list[0].vod_remarks, '夸克合集');
+    assert.equal(searchData.list[1].vod_remarks, '4K · 12.0 GB');
+    assert.ok(!JSON.stringify(searchData).includes(cookie));
+
+    // 3. Folder detail natural-sorts episodes (第1集, 第2集, 第10集)
+    const folderId = searchData.list[0].vod_id;
+    const detailRes = await worker.fetch(new Request(`https://adapter.example/t/tok_quark/s/quark?ac=videolist&ids=${folderId}`), env);
+    const detailData = await detailRes.json();
+    assertLibreTvCompatible(detailData);
+    const froms = detailData.list[0].vod_play_from.split('$$$');
+    assert.deepEqual(froms, ['quark_hls', 'quark_raw']);
+    const hlsEps = detailData.list[0].vod_play_url.split('$$$')[0].split('#');
+    assert.deepEqual(hlsEps.map(e => e.split('$')[0]), ['第1集', '第2集', '第10集']);
+
+    // 4. Play ep1 via quark_auto -> returns multi-bitrate Master M3U8 with 4k & high variants
+    const ep1Url = hlsEps[0].split('$')[1];
+    const masterRes = await worker.fetch(new Request(ep1Url), env);
+    assert.equal(masterRes.status, 200);
+    const masterText = await masterRes.text();
+    assert.ok(masterText.includes('#EXT-X-STREAM-INF'));
+    assert.ok(masterText.includes(encodeURIComponent('https://qcdn.example/4k.m3u8')));
+    assert.ok(masterText.includes(encodeURIComponent('https://qcdn.example/high.m3u8')));
+
+    // 4b. Fetch 4k variant -> returns rewritten media playlist referencing seg0.ts
+    const var4kUrl = masterText.split('\n').find(l => l.includes(encodeURIComponent('https://qcdn.example/4k.m3u8')));
+    const m3u8Res = await worker.fetch(new Request(var4kUrl), env);
+    assert.equal(m3u8Res.status, 200);
+    const m3u8Text = await m3u8Res.text();
+    assert.ok(m3u8Text.includes('/stream?u='));
+    assert.ok(m3u8Text.includes(encodeURIComponent('https://qcdn.example/seg0.ts')));
+
+    // 5. Fetch rewritten TS segment -> forwards Quark Cookie & Referer and sets cache header
+    const segUrl = m3u8Text.split('\n').find(l => l.startsWith('https://adapter.example/stream?'));
+    const segRes = await worker.fetch(new Request(segUrl), env);
+    assert.equal(segRes.status, 200);
+    assert.equal(segRes.headers.get('cache-control'), 'public, max-age=3600');
+    const segCall = seenHeaders.find(h => h.url === 'https://qcdn.example/seg0.ts');
+    assert.equal(segCall.cookie, cookie);
+    assert.equal(segCall.referer, 'https://pan.quark.cn/');
+
+    // 6. Play ep2 via quark_auto -> falls back to raw MP4 with Range header
+    const ep2Url = hlsEps[1].split('$')[1];
+    const rawRes = await worker.fetch(new Request(ep2Url, { headers: { Range: 'bytes=0-13' } }), env);
+    assert.equal(rawRes.status, 206);
+    assert.equal(rawRes.headers.get('content-range'), 'bytes 0-13/1000');
+    const rawCall = seenHeaders.find(h => h.url === 'https://qdl.example/raw/ep2.mp4');
+    assert.equal(rawCall.range, 'bytes=0-13');
+    assert.equal(rawCall.cookie, cookie);
+
+    // 7. Reject tampered HMAC signature
+    const badUrl = ep1Url.replace(/sig=[0-9a-f]{64}/, 'sig=' + '0'.repeat(64));
+    const badRes = await worker.fetch(new Request(badUrl), env);
+    assert.equal(badRes.status, 403);
+
+    // 8. playMode: 'raw' keeps quark_raw first
+    const rawModeEnv = { ...env, QUARK_PLAY_MODE: 'raw' };
+    const rawDetail = await (await worker.fetch(new Request(`https://adapter.example/t/tok_quark/s/quark?ac=videolist&ids=${folderId}`), rawModeEnv)).json();
+    assert.equal(rawDetail.list[0].vod_play_from.split('$$$')[0], 'quark_raw');
+    assert.ok(rawDetail.list[0].vod_play_url.split('$$$')[0].includes('fmt=direct'));
+});
+
+test('alist/openlist adapter logs in, falls back when search disabled, and forwards data.header + Range', async () => {
+    const seen = [];
+    globalThis.fetch = async (url, opts = {}) => {
+        const u = String(url);
+        const h = new Headers(opts.headers || {});
+        seen.push({ url: u, auth: h.get('authorization'), range: h.get('range'), referer: h.get('referer'), ua: h.get('user-agent') });
+
+        if (u.endsWith('/api/auth/login')) {
+            return new Response(JSON.stringify({ code: 200, data: { token: 'alist_tok_xyz' } }), {
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+        if (u.endsWith('/api/fs/search')) {
+            return new Response(JSON.stringify({ code: 500, message: 'search not available' }), {
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+        if (u.endsWith('/api/fs/list')) {
+            return new Response(JSON.stringify({
+                code: 200,
+                data: {
+                    total: 2,
+                    content: [
+                        { name: '奥本海默.2160p.mp4', is_dir: false, type: 2, size: 8 * 1024 ** 3, sign: 's1' },
+                        { name: '说明.pdf', is_dir: false, type: 4, size: 100 }
+                    ]
+                }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.endsWith('/api/fs/get')) {
+            return new Response(JSON.stringify({
+                code: 200,
+                data: {
+                    name: '奥本海默.2160p.mp4',
+                    is_dir: false,
+                    size: 8 * 1024 ** 3,
+                    raw_url: 'https://pan-cdn.example/oppenheimer.mp4',
+                    header: { Referer: 'https://pan.quark.cn/', 'User-Agent': 'QuarkCustomUA' }
+                }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u === 'https://pan-cdn.example/oppenheimer.mp4') {
+            return new Response('OPPENHEIMER', {
+                status: 206,
+                headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-10/9999' }
+            });
+        }
+        return new Response('not found', { status: 404 });
+    };
+
+    const env = {
+        STREAM_SECRET: 'sec_alist',
+        UPSTREAMS_JSON: JSON.stringify({
+            pan: {
+                name: 'OpenList',
+                type: 'openlist',
+                url: 'https://alist.example',
+                rootPath: '/电影',
+                username: 'admin',
+                password: 'pw_secret_never_leak'
+            }
+        })
+    };
+
+    const searchRes = await worker.fetch(new Request('https://adapter.example/s/pan?ac=videolist&wd=奥本海默'), env);
+    assert.equal(searchRes.status, 200);
+    const searchData = await searchRes.json();
+    assertLibreTvCompatible(searchData);
+    assert.equal(searchData.list.length, 1);
+    assert.equal(searchData.list[0].vod_remarks, '4K · 8.0 GB');
+
+    const vid = searchData.list[0].vod_id;
+    const detailData = await (await worker.fetch(new Request(`https://adapter.example/s/pan?ac=videolist&ids=${vid}`), env)).json();
+    assertLibreTvCompatible(detailData);
+    const streamUrl = detailData.list[0].vod_play_url.split('$')[1];
+    assert.ok(streamUrl.includes('mode=alist'));
+    assert.ok(streamUrl.includes('fmt=direct'));
+
+    const streamRes = await worker.fetch(new Request(streamUrl, { headers: { Range: 'bytes=0-10' } }), env);
+    assert.equal(streamRes.status, 206);
+    const cdnCall = seen.find(s => s.url === 'https://pan-cdn.example/oppenheimer.mp4');
+    assert.equal(cdnCall.referer, 'https://pan.quark.cn/');
+    assert.equal(cdnCall.ua, 'QuarkCustomUA');
+    assert.equal(cdnCall.range, 'bytes=0-10');
+});
+
+test('emby/jellyfin adapter handles series episodes and never exposes apiKey to client', async () => {
+    const apiKey = 'emby_super_secret_key';
+    const seen = [];
+    globalThis.fetch = async (url, opts = {}) => {
+        const u = String(url);
+        const h = new Headers(opts.headers || {});
+        seen.push({ url: u, token: h.get('x-emby-token'), range: h.get('range') });
+
+        if (u.includes('/Items?Ids=')) {
+            return new Response(JSON.stringify({
+                Items: [{
+                    Id: 'series-1',
+                    Name: '黑镜',
+                    Type: 'Series',
+                    ProductionYear: 2023,
+                    Genres: ['科幻'],
+                    Overview: '科技寓言'
+                }]
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/Shows/series-1/Episodes')) {
+            return new Response(JSON.stringify({
+                Items: [
+                    { Id: 'ep-b', Name: '第二集', ParentIndexNumber: 1, IndexNumber: 2 },
+                    { Id: 'ep-a', Name: '第一集', ParentIndexNumber: 1, IndexNumber: 1 }
+                ]
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/Items?')) {
+            return new Response(JSON.stringify({
+                TotalRecordCount: 1,
+                Items: [{
+                    Id: 'series-1',
+                    Name: '黑镜',
+                    Type: 'Series',
+                    ProductionYear: 2023,
+                    Genres: ['科幻'],
+                    MediaSources: [{ Bitrate: 18500000, MediaStreams: [{ Type: 'Video', Width: 3840, Height: 2160 }] }]
+                }]
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/Videos/ep-a/stream?static=true')) {
+            return new Response('EMBY_STREAM', {
+                status: 206,
+                headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-10/5000' }
+            });
+        }
+        return new Response('not found', { status: 404 });
+    };
+
+    const env = {
+        STREAM_SECRET: 'sec_emby',
+        EMBY_API_KEY: apiKey,
+        UPSTREAMS_JSON: JSON.stringify({
+            emby: { name: '家庭Emby', type: 'emby', url: 'https://emby.example', playMode: 'direct' }
+        })
+    };
+
+    const searchRaw = await (await worker.fetch(new Request('https://adapter.example/s/emby?ac=videolist&wd=黑镜'), env)).text();
+    assert.ok(!searchRaw.includes(apiKey));
+    const searchData = JSON.parse(searchRaw);
+    assertLibreTvCompatible(searchData);
+    assert.equal(searchData.list[0].vod_remarks, '4K · 18.5M');
+
+    const detailRaw = await (await worker.fetch(new Request(`https://adapter.example/s/emby?ac=videolist&ids=${searchData.list[0].vod_id}`), env)).text();
+    assert.ok(!detailRaw.includes(apiKey));
+    const detailData = JSON.parse(detailRaw);
+    assertLibreTvCompatible(detailData);
+    const eps = detailData.list[0].vod_play_url.split('$$$')[0].split('#');
+    assert.equal(eps[0].split('$')[0], 'S01E01 第一集');
+    assert.equal(eps[1].split('$')[0], 'S01E02 第二集');
+
+    const streamUrl = eps[0].split('$')[1];
+    const streamRes = await worker.fetch(new Request(streamUrl, { headers: { Range: 'bytes=0-10' } }), env);
+    assert.equal(streamRes.status, 206);
+    const embyCall = seen.find(s => s.url.includes('/Videos/ep-a/stream?static=true'));
+    assert.equal(embyCall.token, apiKey);
+    assert.equal(embyCall.range, 'bytes=0-10');
+});
+
+test('quark-pansou searches Telegram & PanSou API, drills nested share read-only, skips save on probe, auto-saves & cleans cache on play, and merges with /s/quark', async () => {
+    const cookie = '__pus=secret_pansou_cookie';
+    const events = {
+        saves: 0,
+        mkdirs: 0,
+        deletes: [],
+        probeReused: false
+    };
+    let cacheFiles = [
+        { fid: 'old1', file_name: '旧片1.mp4', dir: false, file_type: 1, obj_category: 'video' },
+        { fid: 'old2', file_name: '旧片2.mp4', dir: false, file_type: 1, obj_category: 'video' },
+        { fid: 'old3', file_name: '旧片3.mp4', dir: false, file_type: 1, obj_category: 'video' }
+    ];
+    let cacheDirCreated = false;
+
+    const tgHtml = `
+      <div class="tgme_widget_message_wrap js-widget_message_wrap">
+        <div class="tgme_widget_message_photo_wrap" style="background-image:url('https://cdn1.telesco.pe/file/earth.jpg')"></div>
+        <div class="tgme_widget_message_text js-message_text">名称：流浪地球 (2019) 4K HDR<br/>描述：太阳急速衰老膨胀<br/>链接：https://pan.quark.cn/s/shareEarth1?pwd=ab12<br/>📁 大小：12.99GB<br/>🏷 标签：#科幻 #灾难</div>
+      </div>
+      <div class="tgme_widget_message_wrap js-widget_message_wrap">
+        <div class="tgme_widget_message_text js-message_text">名称：无关短剧<br/>链接：https://pan.quark.cn/s/unrelated99</div>
+      </div>
+    `;
+
+    globalThis.fetch = async (url, opts = {}) => {
+        const u = String(url);
+
+        if (u.startsWith('https://t.me/s/Quark_Movies')) {
+            return new Response(tgHtml, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+        }
+        if (u === 'https://pansou.example/api/search') {
+            return new Response(JSON.stringify({
+                data: {
+                    merged_by_type: {
+                        quark: [
+                            // Duplicate of shareEarth1 (should deduplicate cleanly)
+                            { url: 'https://pan.quark.cn/s/shareEarth1', note: '流浪地球 4K' },
+                            { url: 'https://pan.quark.cn/s/shareEarth2?pwd=9999', note: '流浪地球2 (2023) 4K DV 21.5GB' }
+                        ]
+                    }
+                }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/share/sharepage/token?')) {
+            const body = JSON.parse(opts.body || '{}');
+            return new Response(JSON.stringify({
+                data: { stoken: `stk_${body.pwd_id}`, title: '流浪地球 (2019) 4K HDR' }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/share/sharepage/detail?')) {
+            if (u.includes('pdir_fid=0')) {
+                return new Response(JSON.stringify({
+                    data: { list: [{ fid: 'subdir_1', file_name: '流浪地球 (2019) 4K HDR', dir: true, file_type: 0 }] }
+                }), { headers: { 'content-type': 'application/json' } });
+            }
+            return new Response(JSON.stringify({
+                data: {
+                    list: [
+                        {
+                            fid: 's_vid_1',
+                            file_name: 'The.Wandering.Earth.2019.2160p.HDR.mkv',
+                            dir: false,
+                            file_type: 1,
+                            obj_category: 'video',
+                            size: 13942852707,
+                            share_fid_token: 'tok_vid_1'
+                        }
+                    ]
+                }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/file/search?')) {
+            return new Response(JSON.stringify({
+                metadata: { _total: 1 },
+                data: {
+                    list: [
+                        { fid: 'my_vid_1', file_name: '我存的流浪地球.4K.mp4', dir: false, file_type: 1, obj_category: 'video', size: 5 * 1024 ** 3 }
+                    ]
+                }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/file/sort?')) {
+            if (u.includes('pdir_fid=0')) {
+                return new Response(JSON.stringify({
+                    data: { list: cacheDirCreated ? [{ fid: 'cache_dir_fid', file_name: 'LibreTV缓存', dir: true, file_type: 0 }] : [] }
+                }), { headers: { 'content-type': 'application/json' } });
+            }
+            if (u.includes('pdir_fid=cache_dir_fid')) {
+                return new Response(JSON.stringify({ data: { list: cacheFiles } }), { headers: { 'content-type': 'application/json' } });
+            }
+        }
+        if (u.includes('/1/clouddrive/file?pr=ucpro&fr=pc&uc_param_str=') && opts.method === 'POST') {
+            events.mkdirs++;
+            cacheDirCreated = true;
+            return new Response(JSON.stringify({ data: { fid: 'cache_dir_fid' } }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/share/sharepage/save?')) {
+            events.saves++;
+            return new Response(JSON.stringify({ data: { task_id: 'task_save_1' } }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/1/clouddrive/task?')) {
+            cacheFiles = [
+                { fid: 'saved_vid_1', file_name: 'The.Wandering.Earth.2019.2160p.HDR.mkv', dir: false, file_type: 1, obj_category: 'video' },
+                ...cacheFiles
+            ];
+            return new Response(JSON.stringify({
+                data: { status: 2, save_as: { save_as_top_fids: ['saved_vid_1'] } }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/file/delete?')) {
+            const body = JSON.parse(opts.body || '{}');
+            events.deletes.push(...(body.filelist || []));
+            return new Response(JSON.stringify({ data: { task_id: 'task_del_1' } }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u.includes('/file/v2/play?')) {
+            return new Response(JSON.stringify({
+                data: { video_list: [{ resolution: '4k', video_info: { url: 'https://qcdn.example/share4k.m3u8' } }] }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        if (u === 'https://qcdn.example/share4k.m3u8') {
+            return new Response('#EXTM3U\n#EXTINF:6.0,\nchunk0.ts\n', {
+                headers: { 'content-type': 'application/vnd.apple.mpegurl' }
+            });
+        }
+        return new Response('not found', { status: 404 });
+    };
+
+    const env = {
+        AUTH_TOKEN: 'tok_ps',
+        STREAM_SECRET: 'sec_ps',
+        QUARK_COOKIE: cookie,
+        QUARK_PANSOU_ENABLED: 'true',
+        QUARK_TG_CHANNELS: 'Quark_Movies',
+        PANSOU_URLS: 'https://pansou.example/api/search',
+        QUARK_CACHE_MAX_ITEMS: '3'
+    };
+
+    // 1. /health lists quark-pansou without leaking cookie
+    const healthRaw = await (await worker.fetch(new Request('https://adapter.example/health'), env)).text();
+    const health = JSON.parse(healthRaw);
+    assert.ok(health.sources.includes('quark'));
+    assert.ok(health.sources.includes('quark-pansou'));
+    assert.ok(!healthRaw.includes(cookie));
+
+    // 2. Search /s/quark-pansou deduplicates & filters unrelated item
+    const psSearch = await (await worker.fetch(new Request('https://adapter.example/t/tok_ps/s/quark-pansou?ac=videolist&wd=流浪地球'), env)).json();
+    assertLibreTvCompatible(psSearch);
+    assert.equal(psSearch.list.length, 2);
+    assert.ok(psSearch.list[0].vod_pic.includes('earth.jpg') || psSearch.list[1].vod_pic.includes('earth.jpg'));
+
+    // 3. Detail drills into nested folder read-only (zero saves / mkdirs)
+    const earth1 = psSearch.list.find(x => x.vod_name.includes('流浪地球 (2019)'));
+    assert.ok(earth1);
+    const detail = await (await worker.fetch(new Request(`https://adapter.example/t/tok_ps/s/quark-pansou?ac=videolist&ids=${earth1.vod_id}`), env)).json();
+    assertLibreTvCompatible(detail);
+    assert.equal(events.saves, 0);
+    assert.equal(events.mkdirs, 0);
+    const playUrl = detail.list[0].vod_play_url.split('$$$')[0].split('$')[1];
+    assert.ok(playUrl.includes('mode=quark_share_auto'));
+
+    // 4. Probe request with X-LibreTV-Probe: 1 returns instant 200 without saving
+    const probeRes = await worker.fetch(new Request(playUrl, { headers: { 'X-LibreTV-Probe': '1' } }), env);
+    assert.equal(probeRes.status, 200);
+    assert.equal(probeRes.headers.get('content-type'), 'video/mp4');
+    assert.equal(events.saves, 0);
+    assert.equal(events.mkdirs, 0);
+
+    // 5. Real playback creates cache dir, saves share, polls task, cleans oldest item, returns rewritten 4K M3U8
+    const pendingTasks = [];
+    const execCtx = { waitUntil: (p) => pendingTasks.push(p) };
+    const playRes = await worker.fetch(new Request(playUrl), env, execCtx);
+    assert.equal(playRes.status, 200);
+    const m3u8 = await playRes.text();
+    assert.ok(m3u8.includes(encodeURIComponent('https://qcdn.example/chunk0.ts')));
+    await Promise.all(pendingTasks);
+    assert.equal(events.mkdirs, 1);
+    assert.equal(events.saves, 1);
+    assert.deepEqual(events.deletes, ['old3']);
+
+    // 6. Second playback hits cache -> no extra save
+    const playRes2 = await worker.fetch(new Request(playUrl), env, execCtx);
+    assert.equal(playRes2.status, 200);
+    assert.equal(events.saves, 1);
+
+    // 7. /s/quark with QUARK_PANSOU_ENABLED=true merges personal drive + pan search
+    const merged = await (await worker.fetch(new Request('https://adapter.example/t/tok_ps/s/quark?ac=videolist&wd=流浪地球'), env)).json();
+    assertLibreTvCompatible(merged);
+    assert.ok(merged.list.some(i => i.vod_name.includes('我存的流浪地球')));
+    assert.ok(merged.list.some(i => i.vod_name.includes('流浪地球 (2019)')));
+});
+
+test('quark-pansou deduplicates multi-version DV/HDR/SDR episodes, prefers SDR, uses clean labels, and warns on DV-only shares', async () => {
+    globalThis.fetch = async (url, opts = {}) => {
+        const u = String(url);
+        if (u.includes('/share/sharepage/token?')) {
+            const body = JSON.parse(opts.body || '{}');
+            return new Response(JSON.stringify({ data: { stoken: `stk_${body.pwd_id}`, title: '测试剧集' } }), {
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+        if (u.includes('/share/sharepage/detail?')) {
+            if (u.includes('pwd_id=multiVer')) {
+                return new Response(JSON.stringify({
+                    data: {
+                        list: [
+                            { fid: 'e1_dv', file_name: 'S01E01.2026.2160p.60fps.WEB-DL.DV.H.265.10bit.AAC.mkv', dir: false, file_type: 1, obj_category: 'video', size: 4e9, share_fid_token: 't1dv' },
+                            { fid: 'e1_hdr', file_name: 'S01E01.2026.2160p.60fps.WEB-DL.HDR.H.265.10bit.AAC.mkv', dir: false, file_type: 1, obj_category: 'video', size: 4e9, share_fid_token: 't1hdr' },
+                            { fid: 'e1_sdr', file_name: 'S01E01.2026.2160p.60fps.WEB-DL.H.265.AAC.mp4', dir: false, file_type: 1, obj_category: 'video', size: 3e9, share_fid_token: 't1sdr' },
+                            { fid: 'e2_dv', file_name: 'S01E02.2026.2160p.60fps.WEB-DL.DV.H.265.10bit.AAC.mkv', dir: false, file_type: 1, obj_category: 'video', size: 4e9, share_fid_token: 't2dv' },
+                            { fid: 'e2_hdr', file_name: 'S01E02.2026.2160p.60fps.WEB-DL.HDR.H.265.10bit.AAC.mkv', dir: false, file_type: 1, obj_category: 'video', size: 4e9, share_fid_token: 't2hdr' },
+                            { fid: 'e2_sdr', file_name: 'S01E02.2026.2160p.60fps.WEB-DL.H.265.AAC.mp4', dir: false, file_type: 1, obj_category: 'video', size: 3e9, share_fid_token: 't2sdr' }
+                        ]
+                    }
+                }), { headers: { 'content-type': 'application/json' } });
+            }
+            return new Response(JSON.stringify({
+                data: {
+                    list: [
+                        { fid: 'dv_only_1', file_name: 'S01E01.2160p.DV.mkv', dir: false, file_type: 1, obj_category: 'video', size: 5e9, share_fid_token: 'tdv1' },
+                        { fid: 'dv_only_2', file_name: 'S01E02.2160p.DV.mkv', dir: false, file_type: 1, obj_category: 'video', size: 5e9, share_fid_token: 'tdv2' }
+                    ]
+                }
+            }), { headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('not found', { status: 404 });
+    };
+
+    const env = { AUTH_TOKEN: 'tok_d', STREAM_SECRET: 'sec_d', QUARK_COOKIE: '__pus=dummy' };
+
+    const multiId = encodeSafeId('s|multiVer||测试剧集');
+    const multiDetail = await (await worker.fetch(new Request(`https://adapter.example/t/tok_d/s/quark-pansou?ac=videolist&ids=${multiId}`), env)).json();
+    assertLibreTvCompatible(multiDetail);
+    const multiEps = multiDetail.list[0].vod_play_url.split('$$$')[0].split('#');
+    // 6 files deduplicated to 2 clean episodes
+    assert.equal(multiEps.length, 2);
+    assert.deepEqual(multiEps.map(e => e.split('$')[0]), ['第1集', '第2集']);
+    // Must pick SDR over DV/HDR
+    const ep1Ref = new URL(multiEps[0].split('$')[1]).searchParams.get('ref');
+    const ep2Ref = new URL(multiEps[1].split('$')[1]).searchParams.get('ref');
+    assert.ok(ep1Ref.includes('|e1_sdr|'), `expected SDR version, got ${ep1Ref}`);
+    assert.ok(ep2Ref.includes('|e2_sdr|'), `expected SDR version, got ${ep2Ref}`);
+    assert.ok(!multiDetail.list[0].vod_remarks.includes('偏色'));
+
+    const dvOnlyId = encodeSafeId('s|dvOnly||杜比测试');
+    const dvDetail = await (await worker.fetch(new Request(`https://adapter.example/t/tok_d/s/quark-pansou?ac=videolist&ids=${dvOnlyId}`), env)).json();
+    assert.ok(dvDetail.list[0].vod_remarks.includes('偏色'));
+});

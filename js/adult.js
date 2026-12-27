@@ -34,6 +34,40 @@
     let activeUseProxy = false;
     let autoProxyRetried = false;
     let playerWatchdog = null;
+    let playModalSeq = 0;
+    let playerLibsPromise = null;
+
+    function loadScriptOnce(src) {
+        return new Promise((resolve, reject) => {
+            const existing = document.querySelector(`script[src="${src}"]`);
+            if (existing && existing.dataset.loaded === '1') {
+                resolve();
+                return;
+            }
+            const s = document.createElement('script');
+            s.src = src;
+            s.crossOrigin = 'anonymous';
+            s.onload = () => { s.dataset.loaded = '1'; resolve(); };
+            s.onerror = () => reject(new Error(`加载 ${src} 失败`));
+            document.head.appendChild(s);
+        });
+    }
+
+    function ensurePlayerLibsLoaded() {
+        if (typeof Hls !== 'undefined' && typeof Artplayer !== 'undefined') {
+            return Promise.resolve();
+        }
+        if (!playerLibsPromise) {
+            playerLibsPromise = (async () => {
+                if (typeof Hls === 'undefined') await loadScriptOnce('libs/hls.min.js');
+                if (typeof Artplayer === 'undefined') await loadScriptOnce('libs/artplayer.min.js');
+            })().catch(err => {
+                playerLibsPromise = null;
+                throw err;
+            });
+        }
+        return playerLibsPromise;
+    }
 
     function escapeHtml(str) {
         return String(str == null ? '' : str)
@@ -639,24 +673,36 @@
         });
     }
 
-    async function startAdultPlayer(rawUrl, useProxy = false) {
+    async function startAdultPlayer(rawUrl, useProxy = false, modalSeq = playModalSeq) {
         if (!rawUrl) return;
         activeUseProxy = Boolean(useProxy);
         updateProxyButtonLabel();
         hidePlayerError();
         destroyAdultPlayer();
 
+        try {
+            await ensurePlayerLibsLoaded();
+        } catch (err) {
+            if (modalSeq !== playModalSeq) return;
+            showPlayerError(err?.message || '播放器核心库加载失败');
+            return;
+        }
+        if (modalSeq !== playModalSeq) return;
+
         const playUrl = activeUseProxy ? await buildSignedProxyUrl(rawUrl) : rawUrl;
+        if (modalSeq !== playModalSeq) return;
         const container = document.getElementById('adultPlayerContainer');
         if (!container) return;
 
-        const isM3u8 = /\.m3u8(\?|$)/i.test(rawUrl) || activeUseProxy;
+        // 仅依据原始流地址判断是否为 M3U8，避免代理模式下误把 MP4 当 HLS
+        const isM3u8 = /\.m3u8(\?|$)/i.test(rawUrl);
 
         const triggerProxyFallback = (reason) => {
+            if (modalSeq !== playModalSeq) return;
             if (!activeUseProxy && !autoProxyRetried) {
                 autoProxyRetried = true;
                 notify(`${reason}，正在自动切换代理模式重试...`, 'info');
-                startAdultPlayer(rawUrl, true);
+                startAdultPlayer(rawUrl, true, modalSeq);
                 return;
             }
             showPlayerError(reason);
@@ -684,6 +730,7 @@
                     m3u8: function (video, url, artInstance) {
                         if (typeof Hls !== 'undefined' && Hls.isSupported()) {
                             if (artInstance.hls) artInstance.hls.destroy();
+                            let mediaRetries = 0;
                             const hls = new Hls({
                                 enableWorker: true,
                                 lowLatencyMode: false,
@@ -697,9 +744,13 @@
                             hls.on(Hls.Events.MANIFEST_PARSED, () => {
                                 clearPlayerWatchdog();
                             });
+                            hls.on(Hls.Events.FRAG_LOADED, () => {
+                                mediaRetries = 0;
+                            });
                             hls.on(Hls.Events.ERROR, (event, data) => {
-                                if (!data || !data.fatal) return;
-                                if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                                if (!data || !data.fatal || modalSeq !== playModalSeq) return;
+                                if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 2) {
+                                    mediaRetries++;
                                     hls.recoverMediaError();
                                     return;
                                 }
@@ -737,6 +788,7 @@
         const metaEl = document.getElementById('adultPlayerMeta');
         if (!modal) return;
 
+        const seq = ++playModalSeq;
         activePlayItem = item;
         activeEpisodeIdx = 0;
         activeUseProxy = false;
@@ -759,6 +811,7 @@
             if (source) {
                 try {
                     const detailData = await fetchViaProxyJson(`${normalizeUrl(source.url)}?ac=detail&ids=${encodeURIComponent(item.vod_id)}`);
+                    if (seq !== playModalSeq) return;
                     const list = Array.isArray(detailData?.list) ? detailData.list : [];
                     const matched = list.find(entry => String(entry?.vod_id) === String(item.vod_id)) || list[0];
                     if (matched) {
@@ -769,6 +822,7 @@
                 }
             }
         }
+        if (seq !== playModalSeq) return;
 
         if (episodes.length === 0) {
             activeEpisodes = [];
@@ -779,10 +833,11 @@
 
         activeEpisodes = episodes;
         renderEpisodes();
-        startAdultPlayer(episodes[0].url, false);
+        startAdultPlayer(episodes[0].url, false, seq);
     }
 
     function closePlayerModal() {
+        playModalSeq++;
         const modal = document.getElementById('adultPlayerModal');
         destroyAdultPlayer();
         if (modal) {

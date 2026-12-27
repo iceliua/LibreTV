@@ -1,6 +1,9 @@
 // edge-lib/auth.js
 // Cloudflare Edge Functions 共享鉴权与响应工具
 
+let cachedPasswordRaw = null;
+let cachedPasswordHash = '';
+
 export async function sha256Hex(input) {
     const encoder = new TextEncoder();
     const data = encoder.encode(String(input));
@@ -9,7 +12,35 @@ export async function sha256Hex(input) {
     return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
-export async function validateEdgeAuth(request, env = {}) {
+export async function getCachedPasswordHash(serverPassword) {
+    const raw = String(serverPassword || '');
+    if (!raw) return '';
+    if (cachedPasswordRaw === raw && cachedPasswordHash) {
+        return cachedPasswordHash;
+    }
+    const hash = await sha256Hex(raw);
+    cachedPasswordRaw = raw;
+    cachedPasswordHash = hash;
+    return hash;
+}
+
+export function timingSafeEqualStr(a, b) {
+    if (typeof a !== 'string' || typeof b !== 'string') return false;
+    const encoder = new TextEncoder();
+    const ba = encoder.encode(a);
+    const bb = encoder.encode(b);
+    if (ba.length !== bb.length) return false;
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof crypto.subtle.timingSafeEqual === 'function') {
+        return crypto.subtle.timingSafeEqual(ba, bb);
+    }
+    let diff = 0;
+    for (let i = 0; i < ba.length; i++) {
+        diff |= ba[i] ^ bb[i];
+    }
+    return diff === 0;
+}
+
+export async function validateEdgeAuth(request, env = {}, options = {}) {
     const serverPassword = env.PASSWORD;
     if (!serverPassword) {
         return false;
@@ -24,19 +55,25 @@ export async function validateEdgeAuth(request, env = {}) {
     }
 
     try {
-        const expectedHash = await sha256Hex(serverPassword);
-        if (authHash !== expectedHash) {
+        const expectedHash = await getCachedPasswordHash(serverPassword);
+        if (!timingSafeEqualStr(authHash, expectedHash)) {
             return false;
         }
     } catch (e) {
         return false;
     }
 
-    if (timestamp) {
+    if (timestamp !== null && timestamp !== '') {
         const now = Date.now();
-        const maxAge = 10 * 60 * 1000; // 10 分钟
+        const maxAgeMs = typeof options.maxAgeMs === 'number' && options.maxAgeMs > 0
+            ? options.maxAgeMs
+            : 10 * 60 * 1000; // 默认 10 分钟
+        const maxFutureSkewMs = 5 * 60 * 1000; // 允许 5 分钟时钟偏差
         const tsNum = parseInt(timestamp, 10);
-        if (isNaN(tsNum) || (now - tsNum) > maxAge) {
+        if (!Number.isFinite(tsNum) || String(tsNum) !== timestamp.trim()) {
+            return false;
+        }
+        if ((now - tsNum) > maxAgeMs || (tsNum - now) > maxFutureSkewMs) {
             return false;
         }
     }

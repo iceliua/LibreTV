@@ -17,46 +17,90 @@ function hasChinese(str) {
     return /[\u4e00-\u9fff]/.test(str || '');
 }
 
-async function fetchJsonSafe(targetUrl, timeoutMs = SOURCE_TIMEOUT_MS) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-        const resp = await fetch(targetUrl, {
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-                'Accept': 'application/json'
-            },
-            redirect: 'follow',
-            signal: controller.signal
-        });
-        clearTimeout(timer);
-        if (!resp.ok) return null;
-        const text = await resp.text();
-        if (!text) return null;
-        try {
-            return JSON.parse(text);
-        } catch {
-            return null;
+function buildVodSearchUrl(apiBase, params) {
+    const u = new URL(apiBase);
+    for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== null && v !== '') {
+            u.searchParams.set(k, String(v));
         }
-    } catch {
-        clearTimeout(timer);
-        return null;
     }
+    return u.toString();
 }
 
-async function searchSingleSource(source, primaryQuery, upstreamQueries, scoreQueries, yellowFilter = true) {
+function createConcurrencyLimiter(maxConcurrent) {
+    let active = 0;
+    const queue = [];
+    const next = () => {
+        if (active >= maxConcurrent || queue.length === 0) return;
+        const { fn, resolve, reject } = queue.shift();
+        active++;
+        Promise.resolve()
+            .then(fn)
+            .then(resolve, reject)
+            .finally(() => {
+                active--;
+                next();
+            });
+    };
+    return (fn) => new Promise((resolve, reject) => {
+        queue.push({ fn, resolve, reject });
+        next();
+    });
+}
+
+async function fetchJsonSafe(targetUrl, runtimeCtx, timeoutMs = SOURCE_TIMEOUT_MS) {
+    return runtimeCtx.runQueued(async () => {
+        if (runtimeCtx.budget.remaining <= 0) return null;
+        runtimeCtx.budget.remaining--;
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            const resp = await fetch(targetUrl, {
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                    'Accept': 'application/json'
+                },
+                redirect: 'follow',
+                signal: controller.signal
+            });
+            if (!resp.ok) {
+                try { await resp.body?.cancel(); } catch {}
+                return null;
+            }
+            const text = await resp.text();
+            if (!text) return null;
+            try {
+                return JSON.parse(text);
+            } catch {
+                return null;
+            }
+        } catch {
+            return null;
+        } finally {
+            clearTimeout(timer);
+        }
+    });
+}
+
+async function searchSingleSource(source, primaryQuery, upstreamQueries, scoreQueries, yellowFilter, runtimeCtx, totalSourceCount) {
     const started = Date.now();
     const seenIds = new Set();
     const collected = [];
     let ok = false;
 
     const queryList = upstreamQueries.slice(0, 2);
-    const customFilterSuffix = source.isCustom ? `&filterAdult=${yellowFilter ? '1' : '0'}` : '';
 
-    for (const q of queryList) {
-        const base = source.api.replace(/\/+$/, '');
-        const page1Url = `${base}?ac=videolist&wd=${encodeURIComponent(q)}${customFilterSuffix}`;
-        const data = await fetchJsonSafe(page1Url);
+    for (let qi = 0; qi < queryList.length; qi++) {
+        const q = queryList[qi];
+        // 若主词已有 >= 3 条相关结果或子请求预算紧张，跳过别名二次查询
+        if (qi > 0 && (collected.length >= 3 || runtimeCtx.budget.remaining < 4)) {
+            break;
+        }
+        const params = { ac: 'videolist', wd: q };
+        if (source.isCustom) params.filterAdult = yellowFilter ? '1' : '0';
+        const page1Url = buildVodSearchUrl(source.api, params);
+        const data = await fetchJsonSafe(page1Url, runtimeCtx);
         if (!data || !Array.isArray(data.list)) continue;
         ok = true;
 
@@ -90,10 +134,10 @@ async function searchSingleSource(source, primaryQuery, upstreamQueries, scoreQu
 
         const relevantOnPage1 = processPage(data.list);
         const pageCount = parseInt(data.pagecount, 10) || 1;
-        // 防垃圾抓取保护：总页数 <= 20 且第一页有相关结果才拉取第 2 页
-        if (pageCount > 1 && pageCount <= 20 && relevantOnPage1 > 0) {
-            const page2Url = `${base}?ac=videolist&wd=${encodeURIComponent(q)}&pg=2${customFilterSuffix}`;
-            const page2Data = await fetchJsonSafe(page2Url);
+        // 防垃圾抓取保护 + 子请求预算保护：仅源数 <= 10 且预算充足时拉第 2 页
+        if (pageCount > 1 && pageCount <= 20 && relevantOnPage1 > 0 && totalSourceCount <= 10 && runtimeCtx.budget.remaining >= 8) {
+            const page2Url = buildVodSearchUrl(source.api, { ...params, pg: 2 });
+            const page2Data = await fetchJsonSafe(page2Url, runtimeCtx);
             if (page2Data && Array.isArray(page2Data.list)) {
                 processPage(page2Data.list);
             }
@@ -113,7 +157,7 @@ async function searchSingleSource(source, primaryQuery, upstreamQueries, scoreQu
 }
 
 export async function onRequest(context) {
-    const { request, env = {}, waitUntil } = context;
+    const { request, env = {} } = context;
 
     if (request.method === 'OPTIONS') {
         return corsPreflightResponse();
@@ -205,9 +249,11 @@ export async function onRequest(context) {
         try {
             const cachedResp = await edgeCache.match(edgeCacheKey);
             if (cachedResp) {
-                const payload = await cachedResp.json();
-                return jsonResponse({ ...payload, cached: true }, 200, {
-                    'Cache-Control': `public, max-age=${EDGE_CACHE_TTL}`
+                const headers = new Headers(cachedResp.headers);
+                headers.set('X-Cache', 'HIT');
+                return new Response(cachedResp.body, {
+                    status: cachedResp.status,
+                    headers
                 });
             }
         } catch {
@@ -226,9 +272,14 @@ export async function onRequest(context) {
         upstreamQueries = [query];
     }
 
+    const runtimeCtx = {
+        runQueued: createConcurrencyLimiter(6),
+        budget: { remaining: 45 }
+    };
+
     const startedAt = Date.now();
     const outcomes = await Promise.all(
-        resolvedSources.map(src => searchSingleSource(src, query, upstreamQueries, scoreQueries, yellowFilter))
+        resolvedSources.map(src => searchSingleSource(src, query, upstreamQueries, scoreQueries, yellowFilter, runtimeCtx, resolvedSources.length))
     );
 
     let allItems = [];
@@ -261,13 +312,17 @@ export async function onRequest(context) {
     };
 
     const response = jsonResponse(payload, 200, {
-        'Cache-Control': `public, max-age=${EDGE_CACHE_TTL}`
+        'Cache-Control': `public, max-age=${EDGE_CACHE_TTL}`,
+        'X-Cache': 'MISS'
     });
 
     if (edgeCache && groups.length > 0) {
         try {
-            const p = edgeCache.put(edgeCacheKey, response.clone());
-            if (typeof waitUntil === 'function') waitUntil(p);
+            const cachedCopy = jsonResponse({ ...payload, cached: true }, 200, {
+                'Cache-Control': `public, max-age=${EDGE_CACHE_TTL}`
+            });
+            const p = edgeCache.put(edgeCacheKey, cachedCopy);
+            if (typeof context.waitUntil === 'function') context.waitUntil(p);
         } catch {
             // 忽略缓存写入错误
         }

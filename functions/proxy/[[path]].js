@@ -1,5 +1,7 @@
 // functions/proxy/[[path]].js
 
+import { validateEdgeAuth, sha256Hex } from '../../edge-lib/auth.js';
+
 // --- 配置 (从 Cloudflare 环境变量读取) ---
 // CACHE_TTL (默认 86400)
 // MAX_RECURSION (默认 5)
@@ -13,16 +15,40 @@ const MEDIA_FILE_EXTENSIONS = [
     '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.tiff', '.svg', '.avif', '.heic'
 ];
 const BINARY_CONTENT_TYPE_PREFIXES = ['image/', 'video/', 'audio/', 'application/octet-stream', 'font/'];
+const DEFAULT_USER_AGENTS = [
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+];
 const UPSTREAM_TIMEOUT_MS = 8000;
 const DOUBAN_IMAGE_CACHE_TTL = 86400; // 24 小时
 const API_CACHE_TTL = 300; // 5 分钟
+const PROXY_AUTH_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 小时，避免长视频分片 10 分钟后 401
+const VOLATILE_M3U8_QUERY_RE = /[?&](?:token|sign|expires|auth_key|signature)=/i;
+
+let cachedAgentsRaw = null;
+let cachedAgentsList = DEFAULT_USER_AGENTS;
+
+function getUserAgents(agentsJson) {
+    if (!agentsJson) return DEFAULT_USER_AGENTS;
+    if (agentsJson === cachedAgentsRaw) return cachedAgentsList;
+    try {
+        const parsedAgents = JSON.parse(agentsJson);
+        if (Array.isArray(parsedAgents) && parsedAgents.length > 0) {
+            cachedAgentsRaw = agentsJson;
+            cachedAgentsList = parsedAgents;
+            return cachedAgentsList;
+        }
+    } catch {
+        // 解析失败回退默认值
+    }
+    return DEFAULT_USER_AGENTS;
+}
 
 /**
  * 主要的 Pages Function 处理函数
  * 拦截发往 /proxy/* 的请求
  */
 export async function onRequest(context) {
-    const { request, env = {}, waitUntil } = context;
+    const { request, env = {} } = context;
     const url = new URL(request.url);
 
     // 预检请求直接放行
@@ -33,20 +59,7 @@ export async function onRequest(context) {
     const DEBUG_ENABLED = (env.DEBUG === 'true');
     const CACHE_TTL = parseInt(env.CACHE_TTL || '86400', 10);
     const MAX_RECURSION = parseInt(env.MAX_RECURSION || '5', 10);
-    let USER_AGENTS = [
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
-    ];
-    try {
-        const agentsJson = env.USER_AGENTS_JSON;
-        if (agentsJson) {
-            const parsedAgents = JSON.parse(agentsJson);
-            if (Array.isArray(parsedAgents) && parsedAgents.length > 0) {
-                USER_AGENTS = parsedAgents;
-            }
-        }
-    } catch (e) {
-        logDebug(`解析环境变量 USER_AGENTS_JSON 失败: ${e.message}，使用默认值`);
-    }
+    const USER_AGENTS = getUserAgents(env.USER_AGENTS_JSON);
 
     function logDebug(message) {
         if (DEBUG_ENABLED) {
@@ -54,11 +67,16 @@ export async function onRequest(context) {
         }
     }
 
+    function setCorsHeaders(headers) {
+        headers.set('Access-Control-Allow-Origin', '*');
+        headers.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
+        headers.set('Access-Control-Allow-Headers', '*');
+        headers.set('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, Content-Type');
+    }
+
     function createResponse(body, status = 200, headers = {}) {
         const responseHeaders = new Headers(headers);
-        responseHeaders.set('Access-Control-Allow-Origin', '*');
-        responseHeaders.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
-        responseHeaders.set('Access-Control-Allow-Headers', '*');
+        setCorsHeaders(responseHeaders);
         return new Response(body, { status, headers: responseHeaders });
     }
 
@@ -66,7 +84,8 @@ export async function onRequest(context) {
         const isLivePlaylist = typeof content === 'string' && !content.includes('#EXT-X-ENDLIST');
         return createResponse(content, 200, {
             'Content-Type': 'application/vnd.apple.mpegurl',
-            'Cache-Control': isLivePlaylist ? 'no-store' : `public, max-age=${CACHE_TTL}`
+            'Cache-Control': isLivePlaylist ? 'no-store' : `public, max-age=${CACHE_TTL}`,
+            'X-Content-Type-Options': 'nosniff'
         });
     }
 
@@ -125,44 +144,6 @@ export async function onRequest(context) {
         return MEDIA_FILE_EXTENSIONS.some(ext => lower.endsWith(ext));
     }
 
-    // 验证代理请求的鉴权
-    async function validateAuth(req, environment) {
-        const reqUrl = new URL(req.url);
-        const authHash = reqUrl.searchParams.get('auth');
-        const timestamp = reqUrl.searchParams.get('t');
-
-        const serverPassword = environment.PASSWORD;
-        if (!serverPassword) {
-            console.error('服务器未设置 PASSWORD 环境变量，代理访问被拒绝');
-            return false;
-        }
-
-        try {
-            const encoder = new TextEncoder();
-            const data = encoder.encode(serverPassword);
-            const hashBuffer = await crypto.subtle.digest('SHA-256', data);
-            const hashArray = Array.from(new Uint8Array(hashBuffer));
-            const serverPasswordHash = hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
-
-            if (!authHash || authHash !== serverPasswordHash) {
-                return false;
-            }
-        } catch (error) {
-            console.error('计算密码哈希失败:', error);
-            return false;
-        }
-
-        if (timestamp) {
-            const now = Date.now();
-            const maxAge = 10 * 60 * 1000; // 10 分钟
-            if (now - parseInt(timestamp, 10) > maxAge) {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
     const targetUrl = getTargetUrlFromPath(url.pathname);
     if (!targetUrl) {
         return createResponse('无效的代理请求。路径应为 /proxy/<经过编码的URL>', 400);
@@ -172,7 +153,7 @@ export async function onRequest(context) {
     const allowUnauth = isDoubanImage && (request.method === 'GET' || request.method === 'HEAD');
 
     if (!allowUnauth) {
-        const isValidAuth = await validateAuth(request, env);
+        const isValidAuth = await validateEdgeAuth(request, env, { maxAgeMs: PROXY_AUTH_MAX_AGE_MS });
         if (!isValidAuth) {
             return createResponse(JSON.stringify({
                 success: false,
@@ -183,12 +164,12 @@ export async function onRequest(context) {
         }
     }
 
-    // 边缘缓存（Cloudflare caches.default），去除临时 auth 和 t 参数
-    const isCacheableGet = request.method === 'GET' && (isDoubanImage || isCacheableJsonApi(targetUrl));
+    // 边缘缓存（Cloudflare caches.default），使用规范化 targetUrl 并剥离临时 auth / t 参数
+    const isCacheableGet = request.method === 'GET' && !request.headers.get('Range') && (isDoubanImage || isCacheableJsonApi(targetUrl));
     const edgeCacheTtl = isDoubanImage ? DOUBAN_IMAGE_CACHE_TTL : API_CACHE_TTL;
     const edgeCache = (typeof caches !== 'undefined' && caches.default) ? caches.default : null;
     const edgeCacheKey = isCacheableGet
-        ? new Request(`${url.origin}${url.pathname}`, { method: 'GET' })
+        ? new Request(`${url.origin}/proxy/${encodeURIComponent(targetUrl)}`, { method: 'GET' })
         : null;
 
     if (edgeCache && edgeCacheKey) {
@@ -244,6 +225,7 @@ export async function onRequest(context) {
     }
 
     async function fetchUpstream(target) {
+        const isHeadBinary = request.method === 'HEAD' && isBinaryContent(target, '');
         const headers = new Headers({
             'User-Agent': getRandomUserAgent(),
             'Accept': isDoubanImageUrl(target) ? 'image/avif,image/webp,image/*,*/*;q=0.8' : '*/*',
@@ -253,33 +235,67 @@ export async function onRequest(context) {
                 : `${new URL(target).origin}/`
         });
 
+        const rangeHeader = request.headers.get('Range');
+        if (rangeHeader) headers.set('Range', rangeHeader);
+        const ifNoneMatch = request.headers.get('If-None-Match');
+        if (ifNoneMatch) headers.set('If-None-Match', ifNoneMatch);
+        const ifModifiedSince = request.headers.get('If-Modified-Since');
+        if (ifModifiedSince) headers.set('If-Modified-Since', ifModifiedSince);
+
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+        let timerCleared = false;
+        const clearTimerOnce = () => {
+            if (!timerCleared) {
+                timerCleared = true;
+                clearTimeout(timeoutId);
+            }
+        };
 
         try {
             logDebug(`请求上游: ${target}`);
             const response = await fetch(target, {
+                method: isHeadBinary ? 'HEAD' : 'GET',
                 headers,
                 redirect: 'follow',
                 signal: controller.signal
             });
-            clearTimeout(timeoutId);
 
             if (!response.ok) {
+                clearTimerOnce();
+                try { await response.body?.cancel(); } catch {}
                 throw new Error(`HTTP error ${response.status}: ${response.statusText}. URL: ${target}`);
             }
 
+            const finalUrl = response.url || target;
             const contentType = response.headers.get('Content-Type') || '';
-            if (isBinaryContent(target, contentType)) {
-                const buffer = await response.arrayBuffer();
-                return { isBinary: true, body: buffer, contentType, responseHeaders: response.headers };
+            const status = response.status;
+
+            if (isBinaryContent(finalUrl, contentType) || status === 206 || request.method === 'HEAD') {
+                clearTimerOnce();
+                return {
+                    isBinary: true,
+                    body: request.method === 'HEAD' ? null : response.body,
+                    status,
+                    contentType,
+                    responseHeaders: response.headers,
+                    finalUrl
+                };
             }
 
             const content = await response.text();
-            return { isBinary: false, content, contentType, responseHeaders: response.headers };
+            return {
+                isBinary: false,
+                content,
+                status,
+                contentType,
+                responseHeaders: response.headers,
+                finalUrl
+            };
         } catch (error) {
-            clearTimeout(timeoutId);
             throw new Error(`请求目标URL失败 ${target}: ${error.name === 'AbortError' ? '上游请求超时' : error.message}`);
+        } finally {
+            clearTimerOnce();
         }
     }
 
@@ -290,15 +306,8 @@ export async function onRequest(context) {
         return content && typeof content === 'string' && content.trim().startsWith('#EXTM3U');
     }
 
-    function processKeyLine(line, baseUrl) {
-        return line.replace(/URI="([^"]+)"/, (match, uri) => {
-            const absoluteUri = resolveUrl(baseUrl, uri);
-            return `URI="${rewriteUrlToProxy(absoluteUri)}"`;
-        });
-    }
-
-    function processMapLine(line, baseUrl) {
-        return line.replace(/URI="([^"]+)"/, (match, uri) => {
+    function rewriteUriAttribute(line, baseUrl) {
+        return line.replace(/URI="([^"]+)"/g, (match, uri) => {
             const absoluteUri = resolveUrl(baseUrl, uri);
             return `URI="${rewriteUrlToProxy(absoluteUri)}"`;
         });
@@ -317,12 +326,8 @@ export async function onRequest(context) {
             }
             if (!line) continue;
 
-            if (line.startsWith('#EXT-X-KEY')) {
-                output.push(processKeyLine(line, baseUrl));
-                continue;
-            }
-            if (line.startsWith('#EXT-X-MAP')) {
-                output.push(processMapLine(line, baseUrl));
+            if (line.startsWith('#EXT-X-KEY') || line.startsWith('#EXT-X-MAP') || line.startsWith('#EXT-X-MEDIA:')) {
+                output.push(rewriteUriAttribute(line, baseUrl));
                 continue;
             }
             if (line.startsWith('#EXTINF')) {
@@ -351,60 +356,40 @@ export async function onRequest(context) {
             throw new Error(`处理主列表时递归层数过多 (${MAX_RECURSION}): ${masterUrl}`);
         }
 
+        // 原地重写主列表中的所有子流和 #EXT-X-MEDIA 音轨/字幕 URI，保留 ABR 多档位切换能力
         const baseUrl = getBaseUrl(masterUrl);
         const lines = content.split('\n');
-        let highestBandwidth = -1;
-        let bestVariantUrl = '';
+        const output = [];
 
         for (let i = 0; i < lines.length; i++) {
-            if (lines[i].startsWith('#EXT-X-STREAM-INF')) {
-                const bandwidthMatch = lines[i].match(/BANDWIDTH=(\d+)/);
-                const currentBandwidth = bandwidthMatch ? parseInt(bandwidthMatch[1], 10) : 0;
-
-                let variantUriLine = '';
-                for (let j = i + 1; j < lines.length; j++) {
-                    const line = lines[j].trim();
-                    if (line && !line.startsWith('#')) {
-                        variantUriLine = line;
-                        i = j;
-                        break;
-                    }
-                }
-
-                if (variantUriLine && currentBandwidth >= highestBandwidth) {
-                    highestBandwidth = currentBandwidth;
-                    bestVariantUrl = resolveUrl(baseUrl, variantUriLine);
-                }
+            const line = lines[i].trim();
+            if (!line && i === lines.length - 1) {
+                output.push(line);
+                continue;
             }
-        }
+            if (!line) continue;
 
-        if (!bestVariantUrl) {
-            for (let i = 0; i < lines.length; i++) {
-                const line = lines[i].trim();
-                if (line && !line.startsWith('#') && (line.endsWith('.m3u8') || line.includes('.m3u8?'))) {
-                    bestVariantUrl = resolveUrl(baseUrl, line);
-                    break;
-                }
+            if (line.startsWith('#EXT-X-MEDIA:') || line.startsWith('#EXT-X-KEY') || line.startsWith('#EXT-X-MAP')) {
+                output.push(rewriteUriAttribute(line, baseUrl));
+                continue;
             }
+            if (!line.startsWith('#')) {
+                const absoluteUrl = resolveUrl(baseUrl, line);
+                output.push(rewriteUrlToProxy(absoluteUrl));
+                continue;
+            }
+            output.push(line);
         }
 
-        if (!bestVariantUrl) {
-            return processMediaPlaylist(masterUrl, content);
-        }
-
-        const upstream = await fetchUpstream(bestVariantUrl);
-        if (upstream.isBinary || !isM3u8Content(upstream.content, upstream.contentType)) {
-            return processMediaPlaylist(bestVariantUrl, upstream.content || '');
-        }
-        return await processM3u8Content(bestVariantUrl, upstream.content, recursionDepth + 1);
+        return output.join('\n');
     }
 
     function putInEdgeCache(resp) {
         if (!edgeCache || !edgeCacheKey) return;
         try {
             const p = edgeCache.put(edgeCacheKey, resp.clone());
-            if (typeof waitUntil === 'function') {
-                waitUntil(p);
+            if (typeof context.waitUntil === 'function') {
+                context.waitUntil(p);
             }
         } catch (cacheErr) {
             logDebug(`写入边缘缓存失败: ${cacheErr.message}`);
@@ -412,20 +397,25 @@ export async function onRequest(context) {
     }
 
     try {
-        // KV 缓存（仅非二进制文本内容）
-        let kvNamespace = null;
-        if (!isDoubanImage && env.LIBRETV_PROXY_KV) {
-            kvNamespace = env.LIBRETV_PROXY_KV;
-        }
+        // KV 缓存（仅非二进制文本内容，避免对 .ts 等媒体分片发起无效 KV 读取）
+        const isTargetBinary = isBinaryContent(targetUrl, '');
+        const kvNamespace = (!isDoubanImage && !isTargetBinary && env.LIBRETV_PROXY_KV)
+            ? env.LIBRETV_PROXY_KV
+            : null;
+        const kvKey = kvNamespace ? `proxy_raw:${await sha256Hex(targetUrl)}` : '';
 
-        if (kvNamespace) {
+        if (kvNamespace && kvKey) {
             try {
-                const cachedDataJson = await kvNamespace.get(`proxy_raw:${targetUrl}`);
+                const cachedDataJson = await kvNamespace.get(kvKey);
                 if (cachedDataJson) {
                     const cachedData = JSON.parse(cachedDataJson);
                     const content = cachedData.body;
                     let headers = {};
-                    try { headers = JSON.parse(cachedData.headers); } catch (e) {}
+                    if (cachedData.headers && typeof cachedData.headers === 'object') {
+                        headers = cachedData.headers;
+                    } else if (typeof cachedData.headers === 'string') {
+                        try { headers = JSON.parse(cachedData.headers); } catch (e) {}
+                    }
                     const contentType = headers['content-type'] || headers['Content-Type'] || '';
                     if (isM3u8Content(content, contentType)) {
                         const processedM3u8 = await processM3u8Content(targetUrl, content, 0);
@@ -442,42 +432,55 @@ export async function onRequest(context) {
 
         const upstream = await fetchUpstream(targetUrl);
 
-        // 二进制响应（图片/音视频分片）直接以原始字节流返回，绝不经 text() 解码
+        // 二进制响应（图片/音视频分片）直接流式透传，支持 206 Range 拖拽与 HEAD
         if (upstream.isBinary) {
             const finalHeaders = new Headers();
             finalHeaders.set('Content-Type', upstream.contentType || 'application/octet-stream');
-            finalHeaders.set('Cache-Control', `public, max-age=${edgeCacheTtl}`);
-            finalHeaders.set('Access-Control-Allow-Origin', '*');
-            finalHeaders.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
-            finalHeaders.set('Access-Control-Allow-Headers', '*');
-            const binaryResp = new Response(upstream.body, { status: 200, headers: finalHeaders });
-            putInEdgeCache(binaryResp);
+            finalHeaders.set('X-Content-Type-Options', 'nosniff');
+            const copyHeaderNames = ['content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified'];
+            for (const name of copyHeaderNames) {
+                const val = upstream.responseHeaders.get(name);
+                if (val) finalHeaders.set(name, val);
+            }
+            if (isDoubanImage || request.method === 'GET') {
+                finalHeaders.set('Cache-Control', upstream.status === 200 && isDoubanImage ? `public, max-age=${edgeCacheTtl}` : `public, max-age=${Math.min(edgeCacheTtl, 3600)}`);
+            }
+            setCorsHeaders(finalHeaders);
+            const binaryResp = new Response(upstream.body, { status: upstream.status, headers: finalHeaders });
+            if (upstream.status === 200 && request.method === 'GET') {
+                putInEdgeCache(binaryResp);
+            }
             return binaryResp;
         }
 
-        const isLiveM3u8 = isM3u8Content(upstream.content, upstream.contentType) && !upstream.content.includes('#EXT-X-ENDLIST');
+        const isM3u8 = isM3u8Content(upstream.content, upstream.contentType);
+        const isLiveM3u8 = isM3u8 && !upstream.content.includes('#EXT-X-ENDLIST');
+        const isVolatileM3u8 = isM3u8 && VOLATILE_M3U8_QUERY_RE.test(upstream.finalUrl || targetUrl);
         const isDecoyVod = isSuspiciousEmptyOrDecoyVodList(targetUrl, upstream.content);
-        if (kvNamespace && !isLiveM3u8 && !isDecoyVod) {
+        if (kvNamespace && kvKey && !isLiveM3u8 && !isVolatileM3u8 && !isDecoyVod) {
             try {
                 const headersToCache = {};
                 upstream.responseHeaders.forEach((value, key) => {
-                    headersToCache[key.toLowerCase()] = value;
+                    const lower = key.toLowerCase();
+                    if (lower !== 'set-cookie' && lower !== 'content-encoding' && lower !== 'content-length') {
+                        headersToCache[lower] = value;
+                    }
                 });
                 const kvTask = kvNamespace.put(
-                    `proxy_raw:${targetUrl}`,
-                    JSON.stringify({ body: upstream.content, headers: JSON.stringify(headersToCache) }),
+                    kvKey,
+                    JSON.stringify({ body: upstream.content, headers: headersToCache }),
                     { expirationTtl: CACHE_TTL }
                 );
-                if (typeof waitUntil === 'function') {
-                    waitUntil(kvTask);
+                if (typeof context.waitUntil === 'function') {
+                    context.waitUntil(kvTask);
                 }
             } catch (kvError) {
                 logDebug(`写入 KV 缓存失败: ${kvError.message}`);
             }
         }
 
-        if (isM3u8Content(upstream.content, upstream.contentType)) {
-            const processedM3u8 = await processM3u8Content(targetUrl, upstream.content, 0);
+        if (isM3u8) {
+            const processedM3u8 = await processM3u8Content(upstream.finalUrl || targetUrl, upstream.content, 0);
             return createM3u8Response(processedM3u8);
         }
 
@@ -485,10 +488,10 @@ export async function onRequest(context) {
         const finalHeaders = new Headers(upstream.responseHeaders);
         finalHeaders.delete('content-encoding');
         finalHeaders.delete('content-length');
+        finalHeaders.delete('set-cookie');
         finalHeaders.set('Cache-Control', shouldCacheText ? `public, max-age=${edgeCacheTtl}` : 'no-store');
-        finalHeaders.set('Access-Control-Allow-Origin', '*');
-        finalHeaders.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
-        finalHeaders.set('Access-Control-Allow-Headers', '*');
+        finalHeaders.set('X-Content-Type-Options', 'nosniff');
+        setCorsHeaders(finalHeaders);
         const textResp = new Response(upstream.content, { status: 200, headers: finalHeaders });
         if (shouldCacheText) {
             putInEdgeCache(textResp);

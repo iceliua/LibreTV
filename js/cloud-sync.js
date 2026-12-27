@@ -141,14 +141,27 @@
         return true;
     }
 
+    function stripHistoryForSync(list) {
+        if (!Array.isArray(list)) return [];
+        return list.slice(0, 50).map(item => {
+            if (!item || typeof item !== 'object') return null;
+            const { episodes, episodeLabels, ...rest } = item;
+            if (Array.isArray(episodes) && !rest.totalEpisodes) {
+                rest.totalEpisodes = episodes.length;
+            }
+            return rest;
+        }).filter(Boolean);
+    }
+
     function collectLocalPayload() {
         let history = [];
         let searchHistory = [];
         const skipSettings = {};
+        let deletedHistory = {};
 
         try {
             const parsed = JSON.parse(localStorage.getItem('viewingHistory') || '[]');
-            if (Array.isArray(parsed)) history = parsed.slice(0, 50);
+            history = stripHistoryForSync(parsed);
         } catch {}
 
         try {
@@ -165,6 +178,13 @@
             }
         } catch {}
 
+        try {
+            const parsed = JSON.parse(localStorage.getItem('deletedViewingHistory') || '{}');
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                deletedHistory = parsed;
+            }
+        } catch {}
+
         let favorites = [];
         try {
             const parsed = JSON.parse(localStorage.getItem('watchFavorites') || '[]');
@@ -172,7 +192,7 @@
         } catch {}
 
         const clearedHistoryAt = Number(localStorage.getItem(CLEARED_AT_KEY) || '0') || 0;
-        return { history, searchHistory, settings: { skipSettings, favorites }, clearedHistoryAt };
+        return { history, searchHistory, settings: { skipSettings, favorites, deletedHistory }, clearedHistoryAt };
     }
 
     function getHistoryKey(item) {
@@ -184,23 +204,69 @@
 
     function mergeAndSaveLocal(remote) {
         const local = collectLocalPayload();
+        let rawLocalHistory = [];
+        try {
+            const p = JSON.parse(localStorage.getItem('viewingHistory') || '[]');
+            if (Array.isArray(p)) rawLocalHistory = p;
+        } catch {}
+        const localEpisodesByKey = new Map();
+        for (const it of rawLocalHistory) {
+            const k = getHistoryKey(it);
+            if (k && Array.isArray(it.episodes) && it.episodes.length > 0) {
+                localEpisodesByKey.set(k, it.episodes);
+            }
+        }
+
         let localHasExtra = false;
 
-        // 1. 合并观看历史
+        // 0. 合并删除墓碑
+        const remoteDeleted = (remote.settings && remote.settings.deletedHistory && typeof remote.settings.deletedHistory === 'object')
+            ? remote.settings.deletedHistory
+            : {};
+        const deletedMap = new Map();
+        for (const [k, v] of Object.entries(remoteDeleted)) {
+            const ts = Number(v) || 0;
+            if (k && ts > 0) deletedMap.set(k, ts);
+        }
+        for (const [k, v] of Object.entries(local.settings.deletedHistory || {})) {
+            const ts = Number(v) || 0;
+            if (!k || ts <= 0) continue;
+            if (ts > (deletedMap.get(k) || 0)) {
+                deletedMap.set(k, ts);
+                localHasExtra = true;
+            }
+        }
+        const mergedDeletedObj = Object.fromEntries(
+            Array.from(deletedMap.entries()).sort((a, b) => b[1] - a[1]).slice(0, 200)
+        );
+        if (Object.keys(mergedDeletedObj).length > 0) {
+            localStorage.setItem('deletedViewingHistory', JSON.stringify(mergedDeletedObj));
+        }
+
+        // 1. 合并观看历史（尊重清空时间与单条删除墓碑）
+        const clearedAt = local.clearedHistoryAt || 0;
         const histMap = new Map();
         const remoteHist = Array.isArray(remote.history) ? remote.history : [];
         for (const it of remoteHist) {
             const k = getHistoryKey(it);
-            if (k) histMap.set(k, it);
+            if (!k) continue;
+            const ts = Number(it.timestamp) || 0;
+            const delTs = deletedMap.get(k) || 0;
+            if ((delTs > 0 && ts <= delTs) || (clearedAt > 0 && ts <= clearedAt)) continue;
+            const localEps = localEpisodesByKey.get(k);
+            histMap.set(k, localEps ? { ...it, episodes: localEps } : it);
         }
-        for (const it of local.history) {
+        for (const it of rawLocalHistory) {
             const k = getHistoryKey(it);
             if (!k) continue;
+            const ts = Number(it.timestamp) || 0;
+            const delTs = deletedMap.get(k) || 0;
+            if ((delTs > 0 && ts <= delTs) || (clearedAt > 0 && ts <= clearedAt)) continue;
             const r = histMap.get(k);
             if (!r) {
                 histMap.set(k, it);
                 localHasExtra = true;
-            } else if ((Number(it.timestamp) || 0) > (Number(r.timestamp) || 0)) {
+            } else if (ts > (Number(r.timestamp) || 0)) {
                 histMap.set(k, it);
                 localHasExtra = true;
             }
@@ -209,9 +275,7 @@
             .sort((a, b) => (Number(b.timestamp) || 0) - (Number(a.timestamp) || 0))
             .slice(0, 50);
 
-        if (mergedHist.length > 0 || (remote.updatedAt > 0 && local.history.length === 0)) {
-            localStorage.setItem('viewingHistory', JSON.stringify(mergedHist));
-        }
+        localStorage.setItem('viewingHistory', JSON.stringify(mergedHist));
 
         // 2. 合并搜索历史
         const searchMap = new Map();
@@ -241,13 +305,26 @@
             localStorage.setItem(SEARCH_KEY, JSON.stringify(mergedSearch));
         }
 
-        // 3. 合并跳过片头片尾
+        // 3. 合并跳过片头片尾（以云端有效值补充更新本地）
         const remoteSkip = (remote.settings && typeof remote.settings.skipSettings === 'object')
             ? remote.settings.skipSettings
             : {};
         for (const [k, v] of Object.entries(remoteSkip)) {
-            if (k.startsWith('skipSettings_') && !localStorage.getItem(k)) {
-                try { localStorage.setItem(k, JSON.stringify(v)); } catch {}
+            if (k.startsWith('skipSettings_') && v && typeof v === 'object') {
+                try {
+                    const localRaw = localStorage.getItem(k);
+                    if (!localRaw) {
+                        localStorage.setItem(k, JSON.stringify(v));
+                    } else {
+                        const localObj = JSON.parse(localRaw) || {};
+                        if ((Number(v.intro) || 0) !== (Number(localObj.intro) || 0) || (Number(v.outro) || 0) !== (Number(localObj.outro) || 0)) {
+                            localStorage.setItem(k, JSON.stringify({
+                                intro: Number(v.intro) || Number(localObj.intro) || 0,
+                                outro: Number(v.outro) || Number(localObj.outro) || 0
+                            }));
+                        }
+                    }
+                } catch {}
             }
         }
         for (const [k, v] of Object.entries(local.settings.skipSettings)) {
@@ -539,8 +616,16 @@
             return false;
         }
         isSyncAvailable = null;
+        if (pushTimer) {
+            clearTimeout(pushTimer);
+            pushTimer = null;
+        }
         const pulled = await pullAndMerge(true);
         if (pulled) {
+            if (pushTimer) {
+                clearTimeout(pushTimer);
+                pushTimer = null;
+            }
             await pushNow({ manual: true });
         }
         return pulled;

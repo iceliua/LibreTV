@@ -511,44 +511,7 @@ body {
     color: #ff6b8b;
 }
 
-/* 过滤器禁用样式 - 改进版本 */
-.filter-disabled {
-    position: relative;
-}
-
-.filter-disabled::after {
-    content: '';
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background-color: rgba(0,0,0,0.4);
-    border-radius: 0.5rem;
-    z-index: 5;
-}
-
-.filter-disabled > * {
-    opacity: 0.7;
-}
-
-.filter-disabled .toggle-bg {
-    background-color: #333 !important;
-}
-
-.filter-disabled .toggle-dot {
-    transform: translateX(0) !important;
-    background-color: #666 !important;
-}
-
-/* 改进过滤器禁用样式 */
-.filter-disabled .filter-description {
-    color: #ff6b8b !important;
-    font-style: italic;
-    font-weight: 500;
-}
-
-/* 修改过滤器禁用样式，确保文字清晰可见 */
+/* 过滤器禁用样式 */
 .filter-disabled {
     position: relative;
 }
@@ -566,27 +529,25 @@ body {
 }
 
 .filter-disabled > * {
-    opacity: 1; /* 提高子元素不透明度，保证可见性 */
-    z-index: 6; /* 确保内容在遮罩上方 */
+    opacity: 1;
+    z-index: 6;
 }
 
-/* 改进过滤器禁用状态下的描述样式 */
 .filter-disabled .filter-description {
-    color: #ff7b9d !important; /* 更亮的粉色 */
+    color: #ff7b9d !important;
     font-style: italic;
     font-weight: 500;
-    text-shadow: 0 0 2px rgba(0,0,0,0.8); /* 添加文字阴影提高对比度 */
+    text-shadow: 0 0 2px rgba(0,0,0,0.8);
 }
 
-/* 开关的禁用样式 */
 .filter-disabled .toggle-bg {
     background-color: #444 !important;
     opacity: 0.8;
 }
 
 .filter-disabled .toggle-dot {
-    transform: translateX(0) ;
-    background-color: #777 ;
+    transform: translateX(0);
+    background-color: #777;
     opacity: 0.9;
 }
 
@@ -726,12 +687,6 @@ body {
     color: #10b981;
 }
 
-.history-time {
-    color: #888;
-    font-size: 0.7rem; /* 减小字体大小 */
-    margin-top: 1px; /* 减小顶部边距 */
-}
-
 .history-separator {
     color: #666;
 }
@@ -812,11 +767,11 @@ body {
     transform: translateX(-50%) translateY(0);
 }
 
-/* 锁定控制时屏蔽交互 */
-.player-container.controls-locked .dplayer-controller,
-.player-container.controls-locked .dplayer-mask,
-.player-container.controls-locked .dplayer-bar-wrap,
-.player-container.controls-locked .dplayer-statusbar,
+/* 锁定控制时屏蔽交互（适配 ArtPlayer） */
+.player-container.controls-locked .art-bottom,
+.player-container.controls-locked .art-controls,
+.player-container.controls-locked .art-mask,
+.player-container.controls-locked .art-notice,
 .player-container.controls-locked .shortcut-hint {
     opacity: 0 !important;
     pointer-events: none !important;
@@ -909,11 +864,6 @@ body {
     #results {
         grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
     }
-}
-
-/* 优化卡片内元素间距 */
-.card-hover .p-2 {
-    padding: 0.75rem; /* 增加内边距 */
 }
 
 /* 增加卡片内字体大小 */
@@ -1313,6 +1263,26 @@ body {
 .res-badge-sd {
     background: #475569;
     color: #f1f5f9;
+}
+
+.res-bitrate-ultra {
+    background: linear-gradient(135deg, #f59e0b, #fbbf24);
+    color: #111827;
+}
+
+.res-bitrate-high {
+    background: #0284c7;
+    color: #ffffff;
+}
+
+.res-bitrate-mid {
+    background: #059669;
+    color: #ffffff;
+}
+
+.res-bitrate-low {
+    background: rgba(100, 116, 139, 0.85);
+    color: #e2e8f0;
 }
 
 .res-status-ok {

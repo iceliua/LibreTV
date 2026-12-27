@@ -5,7 +5,267 @@ import { validateEdgeAuth, jsonResponse, corsPreflightResponse } from '../../edg
 
 const PROBE_TIMEOUT_MS = 3500;
 const SEGMENT_PROBE_TIMEOUT_MS = 2000;
+const HEAD_PROBE_TIMEOUT_MS = 1500;
 const MAX_CANDIDATES = 8;
+const MAX_CONCURRENCY = 6;
+const MAX_SEGMENT_PROBE_BYTES = 65536;
+const MAX_PLAYLIST_BYTES = 512 * 1024;
+const DIRECT_VIDEO_EXT_RE = /\.(mp4|mkv|webm|mov|m4v)(\?|$|#)/i;
+const DIRECT_FMT_PARAM_RE = /[?&]fmt=direct(?:&|$)/i;
+const RESOLUTION_RANK_BASE_SCORE = { 4: 12000, 3: 3000, 2: 1500, 1: 700, 0: 0 };
+
+async function mapWithConcurrency(items, limit, fn) {
+    const results = new Array(items.length);
+    let nextIndex = 0;
+    const workerCount = Math.min(limit, items.length);
+    const workers = [];
+    for (let w = 0; w < workerCount; w++) {
+        workers.push((async () => {
+            while (nextIndex < items.length) {
+                const idx = nextIndex++;
+                results[idx] = await fn(items[idx], idx);
+            }
+        })());
+    }
+    await Promise.all(workers);
+    return results;
+}
+
+async function readUpToBytes(resp, maxBytes) {
+    if (!resp.body || typeof resp.body.getReader !== 'function') {
+        const ab = await resp.arrayBuffer();
+        const u8 = new Uint8Array(ab);
+        return u8.length > maxBytes ? u8.subarray(0, maxBytes) : u8;
+    }
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let total = 0;
+    let reachedEof = false;
+    try {
+        while (total < maxBytes) {
+            const { value, done } = await reader.read();
+            if (done) {
+                reachedEof = true;
+                break;
+            }
+            if (!value) continue;
+            const remaining = maxBytes - total;
+            if (value.byteLength > remaining) {
+                chunks.push(value.subarray(0, remaining));
+                total += remaining;
+                break;
+            }
+            chunks.push(value);
+            total += value.byteLength;
+        }
+        if (!reachedEof) {
+            try { await reader.cancel(); } catch {}
+        }
+    } catch {
+        try { await reader.cancel(); } catch {}
+    } finally {
+        try { reader.releaseLock(); } catch {}
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+        out.set(c, offset);
+        offset += c.byteLength;
+    }
+    return out;
+}
+
+async function readTextUpToBytes(resp, maxBytes = MAX_PLAYLIST_BYTES) {
+    const bytes = await readUpToBytes(resp, maxBytes);
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+function parseContentRangeTotal(headerVal) {
+    if (!headerVal) return 0;
+    const m = String(headerVal).match(/bytes\s+(?:\d+-\d+|\*)\/(\d+)/i);
+    if (!m) return 0;
+    const n = parseInt(m[1], 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function parseContentLength(headerVal) {
+    if (!headerVal) return 0;
+    const n = parseInt(String(headerVal), 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function isDirectVideoResponse(resp, targetUrl, finalUrl) {
+    const contentType = String(resp.headers.get('content-type') || '').toLowerCase();
+    const contentLength = parseContentLength(resp.headers.get('content-length')) ||
+        parseContentRangeTotal(resp.headers.get('content-range'));
+    const hasDirectExt = DIRECT_VIDEO_EXT_RE.test(finalUrl || '') || DIRECT_VIDEO_EXT_RE.test(targetUrl || '');
+    const hasDirectParam = DIRECT_FMT_PARAM_RE.test(targetUrl || '') || DIRECT_FMT_PARAM_RE.test(finalUrl || '');
+
+    if (contentType.startsWith('video/')) return true;
+    if (hasDirectParam && !contentType.includes('mpegurl') && !contentType.includes('json') && !contentType.includes('html')) {
+        return true;
+    }
+    if (contentType.includes('octet-stream') && (contentLength > 2 * 1024 * 1024 || hasDirectExt)) {
+        return true;
+    }
+    return false;
+}
+
+function pickBestVariantFromMaster(m3u8Text, baseUrl) {
+    const lines = String(m3u8Text || '').split(/\r?\n/);
+    let best = null;
+
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
+
+        let uri = '';
+        for (let j = i + 1; j < lines.length; j++) {
+            const next = lines[j].trim();
+            if (!next) continue;
+            if (next.startsWith('#')) {
+                if (next.startsWith('#EXT-X-STREAM-INF:')) break;
+                continue;
+            }
+            uri = next;
+            i = j;
+            break;
+        }
+        if (!uri) continue;
+
+        let variantUrl = '';
+        try {
+            variantUrl = new URL(uri, baseUrl).toString();
+        } catch {
+            continue;
+        }
+
+        const avgBwMatch = line.match(/AVERAGE-BANDWIDTH=(\d+)/i);
+        const bwMatch = line.match(/(?:^|,)BANDWIDTH=(\d+)/i);
+        const bandwidth = avgBwMatch ? (parseInt(avgBwMatch[1], 10) || 0) : (bwMatch ? (parseInt(bwMatch[1], 10) || 0) : 0);
+        const manifestBitrateKbps = bandwidth > 0 ? Math.round(bandwidth / 1000) : 0;
+
+        let res = { label: '', rank: 0, width: 0, height: 0 };
+        const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
+        if (resMatch) {
+            res = classifyDimensions(resMatch[1], resMatch[2]);
+        } else {
+            const hint = parseResolutionFromPathHint(variantUrl);
+            if (hint.rank > 0) res = hint;
+        }
+
+        const candidate = { variantUrl, manifestBitrateKbps, resolution: res, bandwidth };
+        if (
+            !best ||
+            candidate.resolution.rank > best.resolution.rank ||
+            (candidate.resolution.rank === best.resolution.rank && candidate.bandwidth > best.bandwidth)
+        ) {
+            best = candidate;
+        }
+    }
+
+    return best;
+}
+
+function pickRepresentativeSegment(mediaPlaylistText, baseUrl) {
+    const lines = String(mediaPlaylistText || '').split(/\r?\n/);
+    const segments = [];
+    let pendingDuration = 0;
+    let sawDiscontinuity = false;
+
+    for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (line.startsWith('#EXT-X-DISCONTINUITY')) {
+            sawDiscontinuity = true;
+            continue;
+        }
+        if (line.startsWith('#EXTINF:')) {
+            const m = line.match(/^#EXTINF:([0-9]+(?:\.[0-9]+)?)/i);
+            pendingDuration = m ? (parseFloat(m[1]) || 0) : 0;
+            continue;
+        }
+        if (line.startsWith('#')) continue;
+
+        let segUrl = '';
+        try {
+            segUrl = new URL(line, baseUrl).toString();
+        } catch {
+            pendingDuration = 0;
+            continue;
+        }
+
+        segments.push({
+            url: segUrl,
+            duration: pendingDuration,
+            afterDiscontinuity: sawDiscontinuity
+        });
+        pendingDuration = 0;
+        sawDiscontinuity = false;
+        if (segments.length >= 6) break;
+    }
+
+    if (segments.length === 0) return { segUrl: '', durationSec: 0 };
+
+    // 优先选择非 discontinuity 后的第 2 个分片（跳过常见的片头广告切片）
+    if (segments.length > 1) {
+        const nonDiscIdx1 = segments.slice(1).find(s => !s.afterDiscontinuity && s.duration >= 2.0);
+        if (nonDiscIdx1) return { segUrl: nonDiscIdx1.url, durationSec: nonDiscIdx1.duration };
+    }
+    const firstNonDisc = segments.find(s => !s.afterDiscontinuity && s.duration >= 2.0);
+    if (firstNonDisc) return { segUrl: firstNonDisc.url, durationSec: firstNonDisc.duration };
+
+    const firstWithDur = segments.find(s => s.duration > 0);
+    if (firstWithDur) return { segUrl: firstWithDur.url, durationSec: firstWithDur.duration };
+
+    return { segUrl: segments[0].url, durationSec: 0 };
+}
+
+function computeQualityScore({ bitrateKbps = 0, isDirectVideo = false, fileSizeBytes = 0, resolutionRank = 0 }) {
+    if (bitrateKbps > 0) return bitrateKbps;
+    if (isDirectVideo) {
+        if (fileSizeBytes >= 1500 * 1024 * 1024) return 15000;
+        if (fileSizeBytes >= 300 * 1024 * 1024) return 8000;
+        return 5000;
+    }
+    return RESOLUTION_RANK_BASE_SCORE[resolutionRank] || 0;
+}
+
+function extractTsPayloads(uint8Array) {
+    if (!uint8Array || uint8Array.length < 376) return null;
+    if (uint8Array[0] !== 0x47 || uint8Array[188] !== 0x47) return null;
+    const parts = [];
+    let total = 0;
+    for (let i = 0; i + 188 <= uint8Array.length; i += 188) {
+        if (uint8Array[i] !== 0x47) {
+            // 同步丢失则停止剥离
+            break;
+        }
+        const afc = (uint8Array[i + 3] >> 4) & 0x03;
+        const hasAdaptation = (afc & 0x02) !== 0;
+        const hasPayload = (afc & 0x01) !== 0;
+        if (!hasPayload) continue;
+        let offset = i + 4;
+        if (hasAdaptation) {
+            if (offset >= i + 188) continue;
+            const adaptLen = uint8Array[offset];
+            offset += 1 + adaptLen;
+        }
+        if (offset < i + 188) {
+            const slice = uint8Array.subarray(offset, i + 188);
+            parts.push(slice);
+            total += slice.byteLength;
+        }
+    }
+    if (total === 0) return null;
+    const merged = new Uint8Array(total);
+    let pos = 0;
+    for (const p of parts) {
+        merged.set(p, pos);
+        pos += p.byteLength;
+    }
+    return merged;
+}
 
 function classifyDimensions(width, height) {
     const w = parseInt(width, 10) || 0;
@@ -74,23 +334,23 @@ function parseH264SpsFromTs(uint8Array) {
         if (!uint8Array || uint8Array.length < 16) return null;
         const len = uint8Array.length;
 
-        const readSpsAt = (nalStart) => {
+        const readSpsAt = (buf, nalStart) => {
             // 移除防竞争字节 00 00 03 -> 00 00
             const rbsp = [];
-            const maxScan = Math.min(len, nalStart + 128);
+            const maxScan = Math.min(buf.length, nalStart + 128);
             for (let i = nalStart; i < maxScan; i++) {
-                if (i + 2 < maxScan && uint8Array[i] === 0 && uint8Array[i + 1] === 0 && uint8Array[i + 2] === 1) {
+                if (i + 2 < maxScan && buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 1) {
                     break;
                 }
-                if (i + 3 < maxScan && uint8Array[i] === 0 && uint8Array[i + 1] === 0 && uint8Array[i + 2] === 0 && uint8Array[i + 3] === 1) {
+                if (i + 3 < maxScan && buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 0 && buf[i + 3] === 1) {
                     break;
                 }
-                if (i + 2 < maxScan && uint8Array[i] === 0 && uint8Array[i + 1] === 0 && uint8Array[i + 2] === 3) {
+                if (i + 2 < maxScan && buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 3) {
                     rbsp.push(0, 0);
                     i += 2;
                     continue;
                 }
-                rbsp.push(uint8Array[i]);
+                rbsp.push(buf[i]);
             }
             if (rbsp.length < 6) return null;
 
@@ -208,16 +468,25 @@ function parseH264SpsFromTs(uint8Array) {
             return null;
         };
 
-        for (let i = 0; i < len - 6; i++) {
-            if (uint8Array[i] === 0 && uint8Array[i + 1] === 0 && uint8Array[i + 2] === 1) {
-                const nalHeader = uint8Array[i + 3];
-                if ((nalHeader & 0x80) === 0 && (nalHeader & 0x1f) === 7) {
-                    const parsed = readSpsAt(i + 4);
-                    if (parsed) return parsed;
+        const scanAnnexB = (buf) => {
+            for (let i = 0; i < buf.length - 6; i++) {
+                if (buf[i] === 0 && buf[i + 1] === 0 && buf[i + 2] === 1) {
+                    const nalHeader = buf[i + 3];
+                    if ((nalHeader & 0x80) === 0 && (nalHeader & 0x1f) === 7) {
+                        const parsed = readSpsAt(buf, i + 4);
+                        if (parsed) return parsed;
+                    }
                 }
             }
+            return null;
+        };
+
+        const demuxed = extractTsPayloads(uint8Array);
+        if (demuxed) {
+            const fromTs = scanAnnexB(demuxed);
+            if (fromTs) return fromTs;
         }
-        return null;
+        return scanAnnexB(uint8Array);
     } catch {
         return null;
     }
@@ -236,68 +505,156 @@ async function fetchTextWithTimeout(url, timeoutMs) {
             redirect: 'follow',
             signal: controller.signal
         });
-        clearTimeout(timer);
-        if (!resp.ok) return '';
-        return await resp.text();
+        if (!resp.ok) {
+            try { await resp.body?.cancel(); } catch {}
+            return { text: '', finalUrl: url };
+        }
+        const text = await readTextUpToBytes(resp, MAX_PLAYLIST_BYTES);
+        return { text, finalUrl: resp.url || url };
     } catch {
+        return { text: '', finalUrl: url };
+    } finally {
         clearTimeout(timer);
-        return '';
     }
 }
 
-async function probeResolutionFromFirstSegment(m3u8Text, baseUrl) {
-    if (!m3u8Text || m3u8Text.includes('#EXT-X-KEY')) {
-        return { label: '', rank: 0, width: 0, height: 0 };
+async function fetchHeadContentLength(url, timeoutMs = HEAD_PROBE_TIMEOUT_MS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const resp = await fetch(url, {
+            method: 'HEAD',
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                'Accept': '*/*'
+            },
+            redirect: 'follow',
+            signal: controller.signal
+        });
+        if (!resp.ok) return 0;
+        return parseContentLength(resp.headers.get('content-length'));
+    } catch {
+        return 0;
+    } finally {
+        clearTimeout(timer);
     }
+}
+
+async function probeMediaSegmentStats(m3u8Text, baseUrl, currentRes) {
+    const out = {
+        resolution: currentRes || { label: '', rank: 0, width: 0, height: 0 },
+        manifestBitrateKbps: 0,
+        realBitrateKbps: 0
+    };
+    if (!m3u8Text) return out;
+
     try {
         let playlistText = m3u8Text;
         let currentBase = baseUrl;
 
-        const firstLine = (playlistText.split(/\r?\n/).find(l => l.trim() && !l.trim().startsWith('#')) || '').trim();
-        if (!firstLine) return { label: '', rank: 0, width: 0, height: 0 };
-
-        let targetUrl = new URL(firstLine, currentBase).toString();
-        if (playlistText.includes('#EXT-X-STREAM-INF') || /\.m3u8(\?|$)/i.test(targetUrl)) {
-            const subText = await fetchTextWithTimeout(targetUrl, SEGMENT_PROBE_TIMEOUT_MS);
-            if (!subText || subText.includes('#EXT-X-KEY')) {
-                return { label: '', rank: 0, width: 0, height: 0 };
+        if (playlistText.includes('#EXT-X-STREAM-INF')) {
+            const bestVar = pickBestVariantFromMaster(playlistText, currentBase);
+            if (!bestVar) return out;
+            if (bestVar.manifestBitrateKbps > 0) {
+                out.manifestBitrateKbps = bestVar.manifestBitrateKbps;
             }
-            const subHint = parseResolutionFromM3u8(subText, targetUrl);
-            if (subHint.rank > 0) return subHint;
-            const subFirst = (subText.split(/\r?\n/).find(l => l.trim() && !l.trim().startsWith('#')) || '').trim();
-            if (!subFirst) return { label: '', rank: 0, width: 0, height: 0 };
-            targetUrl = new URL(subFirst, targetUrl).toString();
+            if (
+                bestVar.resolution.rank > out.resolution.rank ||
+                (bestVar.resolution.rank === out.resolution.rank &&
+                    bestVar.resolution.width * bestVar.resolution.height > out.resolution.width * out.resolution.height)
+            ) {
+                out.resolution = bestVar.resolution;
+            }
+
+            const subRes = await fetchTextWithTimeout(bestVar.variantUrl, SEGMENT_PROBE_TIMEOUT_MS);
+            if (!subRes.text) return out;
+            playlistText = subRes.text;
+            currentBase = subRes.finalUrl || bestVar.variantUrl;
+
+            const subHint = parseResolutionFromM3u8(playlistText, currentBase);
+            if (subHint.rank > out.resolution.rank) {
+                out.resolution = subHint;
+            }
+        } else {
+            const firstLine = (playlistText.split(/\r?\n/).find(l => l.trim() && !l.trim().startsWith('#')) || '').trim();
+            if (firstLine && /\.m3u8(\?|$)/i.test(firstLine)) {
+                const subUrl = new URL(firstLine, currentBase).toString();
+                const subRes = await fetchTextWithTimeout(subUrl, SEGMENT_PROBE_TIMEOUT_MS);
+                if (!subRes.text) return out;
+                playlistText = subRes.text;
+                currentBase = subRes.finalUrl || subUrl;
+            }
         }
 
+        const { segUrl, durationSec } = pickRepresentativeSegment(playlistText, currentBase);
+        if (!segUrl) return out;
+
+        const isEncrypted = playlistText.includes('#EXT-X-KEY');
+        const needDimensions = out.resolution.rank === 0 || out.resolution.width === 0;
+
+        let totalBytes = 0;
+        let segBuf = null;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), SEGMENT_PROBE_TIMEOUT_MS);
         try {
-            const segResp = await fetch(targetUrl, {
+            const segResp = await fetch(segUrl, {
                 method: 'GET',
                 headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-                    'Range': 'bytes=0-65535'
+                    'Range': `bytes=0-${MAX_SEGMENT_PROBE_BYTES - 1}`
                 },
                 redirect: 'follow',
                 signal: controller.signal
             });
-            clearTimeout(timer);
-            if (!segResp.ok && segResp.status !== 206) {
-                return { label: '', rank: 0, width: 0, height: 0 };
+            if (segResp.ok || segResp.status === 206) {
+                totalBytes = parseContentRangeTotal(segResp.headers.get('content-range'));
+                if (totalBytes === 0 && segResp.status === 200) {
+                    totalBytes = parseContentLength(segResp.headers.get('content-length'));
+                }
+                if (!isEncrypted && needDimensions) {
+                    segBuf = await readUpToBytes(segResp, MAX_SEGMENT_PROBE_BYTES);
+                } else {
+                    try { await segResp.body?.cancel(); } catch {}
+                }
+            } else {
+                try { await segResp.body?.cancel(); } catch {}
             }
-            const buf = new Uint8Array(await segResp.arrayBuffer());
-            const dims = parseH264SpsFromTs(buf);
-            if (dims) return classifyDimensions(dims.width, dims.height);
         } catch {
+            // 忽略分片读取异常
+        } finally {
             clearTimeout(timer);
+        }
+
+        if (totalBytes === 0) {
+            totalBytes = await fetchHeadContentLength(segUrl, HEAD_PROBE_TIMEOUT_MS);
+        }
+
+        if (totalBytes > 0 && durationSec > 0) {
+            const kbps = Math.round((totalBytes * 8) / (durationSec * 1000));
+            if (kbps >= 50 && kbps <= 120000) {
+                out.realBitrateKbps = kbps;
+            }
+        }
+
+        if (segBuf && !isEncrypted && needDimensions) {
+            const dims = parseH264SpsFromTs(segBuf);
+            if (dims) {
+                const cls = classifyDimensions(dims.width, dims.height);
+                if (
+                    cls.rank > out.resolution.rank ||
+                    (cls.rank === out.resolution.rank && out.resolution.width === 0)
+                ) {
+                    out.resolution = cls;
+                }
+            }
         }
     } catch {
         // 忽略探测异常
     }
-    return { label: '', rank: 0, width: 0, height: 0 };
+    return out;
 }
 
-async function probeCandidate(candidate) {
+async function probeCandidate(candidate, reqOrigin = '') {
     const targetUrl = String(candidate?.url || '').trim();
     const base = {
         source_code: candidate?.source_code || '',
@@ -306,6 +663,12 @@ async function probeCandidate(candidate) {
         url: targetUrl,
         ok: false,
         corsOk: false,
+        isDirectVideo: false,
+        fileSizeBytes: 0,
+        bitrateKbps: 0,
+        bitrateMbps: 0,
+        bitrateSource: '',
+        qualityScore: 0,
         resolution: '',
         resolutionRank: 0,
         width: 0,
@@ -323,40 +686,99 @@ async function probeCandidate(candidate) {
     const started = Date.now();
 
     try {
+        const reqHeaders = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+            'Accept': '*/*',
+            'X-LibreTV-Probe': '1'
+        };
+        if (reqOrigin) reqHeaders['Origin'] = reqOrigin;
+
         const resp = await fetch(targetUrl, {
             method: 'GET',
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-                'Accept': '*/*'
-            },
+            headers: reqHeaders,
             redirect: 'follow',
             signal: controller.signal
         });
         const ms = Date.now() - started;
-        clearTimeout(timer);
 
-        if (!resp.ok) {
+        if (!resp.ok && resp.status !== 206) {
+            try { await resp.body?.cancel(); } catch {}
             return { ...base, ms, error: `HTTP ${resp.status}` };
         }
 
-        const allowOrigin = resp.headers.get('access-control-allow-origin') || '';
-        const corsOk = Boolean(allowOrigin && (allowOrigin === '*' || allowOrigin.length > 0));
-        const text = await resp.text();
+        const allowOrigin = (resp.headers.get('access-control-allow-origin') || '').trim();
+        const corsOk = Boolean(allowOrigin && (allowOrigin === '*' || (reqOrigin && allowOrigin === reqOrigin)));
+        const finalUrl = resp.url || targetUrl;
+
+        // 直链视频（MP4/MKV/网盘原画流）：立即取消 body 读取，防止大文件 OOM
+        if (isDirectVideoResponse(resp, targetUrl, finalUrl)) {
+            const fileSizeBytes = parseContentRangeTotal(resp.headers.get('content-range')) ||
+                parseContentLength(resp.headers.get('content-length'));
+            try { await resp.body?.cancel(); } catch {}
+            clearTimeout(timer);
+
+            let res = parseResolutionFromPathHint(finalUrl);
+            if (res.rank === 0) res = parseResolutionFromPathHint(targetUrl);
+            const qualityScore = computeQualityScore({
+                bitrateKbps: 0,
+                isDirectVideo: true,
+                fileSizeBytes,
+                resolutionRank: res.rank
+            });
+
+            return {
+                ...base,
+                ok: true,
+                corsOk,
+                isDirectVideo: true,
+                fileSizeBytes,
+                bitrateKbps: 0,
+                bitrateMbps: 0,
+                bitrateSource: 'direct',
+                qualityScore,
+                resolution: res.label,
+                resolutionRank: res.rank,
+                width: res.width || 0,
+                height: res.height || 0,
+                ms,
+                error: ''
+            };
+        }
+
+        const text = await readTextUpToBytes(resp, MAX_PLAYLIST_BYTES);
+        clearTimeout(timer);
         const trimmed = (text || '').trim();
 
         if (!trimmed.startsWith('#EXTM3U')) {
             return { ...base, ms, corsOk, error: '非 M3U8' };
         }
 
-        let res = parseResolutionFromM3u8(trimmed, targetUrl);
-        if (res.rank === 0) {
-            res = await probeResolutionFromFirstSegment(trimmed, targetUrl);
-        }
+        let res = parseResolutionFromM3u8(trimmed, finalUrl);
+        const segStats = await probeMediaSegmentStats(trimmed, finalUrl, res);
+        res = segStats.resolution;
+
+        const bitrateKbps = segStats.realBitrateKbps || segStats.manifestBitrateKbps || 0;
+        const bitrateMbps = bitrateKbps > 0 ? Number((bitrateKbps / 1000).toFixed(2)) : 0;
+        const bitrateSource = segStats.realBitrateKbps > 0
+            ? 'segment'
+            : (segStats.manifestBitrateKbps > 0 ? 'manifest' : '');
+        const qualityScore = computeQualityScore({
+            bitrateKbps,
+            isDirectVideo: false,
+            fileSizeBytes: 0,
+            resolutionRank: res.rank
+        });
 
         return {
             ...base,
             ok: true,
             corsOk,
+            isDirectVideo: false,
+            fileSizeBytes: 0,
+            bitrateKbps,
+            bitrateMbps,
+            bitrateSource,
+            qualityScore,
             resolution: res.label,
             resolutionRank: res.rank,
             width: res.width || 0,
@@ -365,12 +787,13 @@ async function probeCandidate(candidate) {
             error: ''
         };
     } catch (err) {
-        clearTimeout(timer);
         return {
             ...base,
             ms: Date.now() - started,
             error: err && err.name === 'AbortError' ? '超时' : '连接失败'
         };
+    } finally {
+        clearTimeout(timer);
     }
 }
 
@@ -408,11 +831,15 @@ export async function onRequest(context) {
         return jsonResponse({ results: [] });
     }
 
-    const results = await Promise.all(candidates.map(probeCandidate));
+    const reqOrigin = request.headers.get('Origin') || new URL(request.url).origin;
+    const results = await mapWithConcurrency(candidates, MAX_CONCURRENCY, (c) => probeCandidate(c, reqOrigin));
 
-    // 按可用性 > 真实清晰度(4K>1080P>720P>SD) > CORS 直连 > 延迟 排序
+    // 按可用性 > 真实码率/画质分桶 > 分辨率(4K>1080P>720P>SD) > CORS 直连 > 延迟 排序（严格可传递）
     results.sort((a, b) => {
         if (a.ok !== b.ok) return a.ok ? -1 : 1;
+        const bucketA = Math.round((a.qualityScore || 0) / 300);
+        const bucketB = Math.round((b.qualityScore || 0) / 300);
+        if (bucketB !== bucketA) return bucketB - bucketA;
         if (b.resolutionRank !== a.resolutionRank) return b.resolutionRank - a.resolutionRank;
         if (a.corsOk !== b.corsOk) return a.corsOk ? -1 : 1;
         const msA = a.ms >= 0 ? a.ms : 999999;

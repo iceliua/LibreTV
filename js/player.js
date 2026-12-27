@@ -1,25 +1,50 @@
 const selectedAPIs = JSON.parse(localStorage.getItem('selectedAPIs') || '[]');
 const customAPIs = JSON.parse(localStorage.getItem('customAPIs') || '[]'); // 存储自定义API列表
 
+// 安全校验同源返回链接（兼容旧版双重编码）
+function sanitizeSameOriginReturnUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return '';
+    let candidate = rawUrl;
+    for (let i = 0; i < 2; i++) {
+        try {
+            const decoded = decodeURIComponent(candidate);
+            if (decoded === candidate) break;
+            candidate = decoded;
+        } catch {
+            break;
+        }
+    }
+    try {
+        const parsed = new URL(candidate, window.location.origin);
+        if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.origin === window.location.origin) {
+            return parsed.href;
+        }
+    } catch {}
+    return '';
+}
+
 // 改进返回功能
 function goBack(event) {
     // 防止默认链接行为
     if (event) event.preventDefault();
     
-    // 1. 优先检查URL参数中的returnUrl
+    // 1. 优先检查URL参数中的returnUrl（校验同源防 javascript:/开放重定向）
     const urlParams = new URLSearchParams(window.location.search);
     const returnUrl = urlParams.get('returnUrl');
     
     if (returnUrl) {
-        // 如果URL中有returnUrl参数，优先使用
-        window.location.href = decodeURIComponent(returnUrl);
-        return;
+        const safeUrl = sanitizeSameOriginReturnUrl(returnUrl);
+        if (safeUrl) {
+            window.location.href = safeUrl;
+            return;
+        }
     }
     
     // 2. 检查localStorage中保存的lastPageUrl
     const lastPageUrl = localStorage.getItem('lastPageUrl');
-    if (lastPageUrl && lastPageUrl !== window.location.href) {
-        window.location.href = lastPageUrl;
+    const safeLastPage = sanitizeSameOriginReturnUrl(lastPageUrl);
+    if (safeLastPage && safeLastPage !== window.location.href) {
+        window.location.href = safeLastPage;
         return;
     }
     
@@ -28,9 +53,11 @@ function goBack(event) {
     
     // 检查 referrer 是否包含搜索参数
     if (referrer && (referrer.includes('/s=') || referrer.includes('?s='))) {
-        // 如果是从搜索页面来的，返回到搜索页面
-        window.location.href = referrer;
-        return;
+        const safeReferrer = sanitizeSameOriginReturnUrl(referrer);
+        if (safeReferrer) {
+            window.location.href = safeReferrer;
+            return;
+        }
     }
     
     // 4. 如果是在iframe中打开的，尝试关闭iframe
@@ -150,8 +177,92 @@ function saveSkipSettings() {
     } catch {}
 }
 
+let playerAbortController = null;
+let mediaAbortController = null;
+let slowLoadTimer = null;
+let currentBrightness = 1.0;
+let probedGroupSources = [];
+let probedGroupSourcesAt = 0;
+let playerSourceProbeRunning = false;
+let currentPlaybackMode = 'm3u8';
+let manualSourceLocked = false;
+let autoUpgradedBitrate = false;
+const PROBE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function formatPlayerBitrate(probe) {
+    if (!probe) return '';
+    const kbps = Number(probe.bitrateKbps) || 0;
+    if (probe.isDirectVideo && kbps <= 0) return '原画';
+    if (kbps >= 1000) return `${(kbps / 1000).toFixed(1)}M`;
+    if (kbps > 0) return `${Math.round(kbps)}K`;
+    return '';
+}
+
+function getBitrateBadgeClass(probe) {
+    const kbps = Number(probe?.bitrateKbps) || 0;
+    if (probe?.isDirectVideo || kbps >= 8000) return 'res-bitrate-ultra';
+    if (kbps >= 3500) return 'res-bitrate-high';
+    if (kbps >= 1800) return 'res-bitrate-mid';
+    return 'res-bitrate-low';
+}
+
+function getProbeQualityScore(r) {
+    if (!r) return 0;
+    const explicit = Number(r.qualityScore) || 0;
+    if (explicit > 0) return explicit;
+    const kbps = Number(r.bitrateKbps) || 0;
+    if (kbps > 0) return kbps;
+    if (r.isDirectVideo) {
+        const size = Number(r.fileSizeBytes) || 0;
+        if (size >= 1500 * 1024 * 1024) return 15000;
+        if (size >= 300 * 1024 * 1024) return 8000;
+        return 5000;
+    }
+    const baseMap = { 4: 12000, 3: 3000, 2: 1500, 1: 700, 0: 0 };
+    return baseMap[Number(r.resolutionRank) || 0] || 0;
+}
+
+function compareProbeByQuality(a, b) {
+    const bucketA = Math.round(getProbeQualityScore(a) / 300);
+    const bucketB = Math.round(getProbeQualityScore(b) / 300);
+    if (bucketB !== bucketA) return bucketB - bucketA;
+    if ((b?.resolutionRank || 0) !== (a?.resolutionRank || 0)) {
+        return (b?.resolutionRank || 0) - (a?.resolutionRank || 0);
+    }
+    if (Boolean(a?.corsOk) !== Boolean(b?.corsOk)) return a?.corsOk ? -1 : 1;
+    const msA = (a && a.ms >= 0) ? a.ms : 999999;
+    const msB = (b && b.ms >= 0) ? b.ms : 999999;
+    return msA - msB;
+}
+
+function detectPlaybackType(rawUrl) {
+    const urlStr = String(rawUrl || '').trim();
+    if (!urlStr) return 'm3u8';
+    if (/[?&]fmt=direct(?:&|$)/i.test(urlStr)) return 'direct';
+    if (/\.m3u8(\?|$|#)/i.test(urlStr) || /[?&]ext=\.m3u8(?:&|$)/i.test(urlStr)) return 'm3u8';
+
+    let checked = urlStr;
+    try {
+        const parsed = new URL(urlStr, window.location.origin);
+        const embedded = parsed.searchParams.get('u');
+        if (embedded) {
+            checked = embedded;
+        } else if (parsed.pathname.includes('/proxy/')) {
+            const idx = parsed.pathname.indexOf('/proxy/');
+            try { checked = decodeURIComponent(parsed.pathname.slice(idx + 7)); } catch {}
+        }
+    } catch {}
+
+    if (/[?&]ext=\.(mp4|mkv|webm|mov|m4v)(?:&|$)/i.test(urlStr)) return 'direct';
+    if (/\.(mp4|mkv|webm|mov|m4v)(\?|$|#)/i.test(checked)) return 'direct';
+    if (/\.m3u8(\?|$|#)/i.test(checked)) return 'm3u8';
+    return 'm3u8';
+}
+
 function loadGroupSourcesForPlayer(currentSourceCode) {
     currentGroupSources = [];
+    probedGroupSources = [];
+    probedGroupSourcesAt = 0;
     failedSourceCodes = new Set();
     if (currentSourceCode) failedSourceCodes.add(String(currentSourceCode));
     try {
@@ -163,6 +274,27 @@ function loadGroupSourcesForPlayer(currentSourceCode) {
             const curNorm = normalizeTitleForMatch(currentVideoTitle || '');
             if (!storedNorm || !curNorm || storedNorm === curNorm || storedNorm.includes(curNorm) || curNorm.includes(storedNorm)) {
                 currentGroupSources = parsed.sources;
+                if (Array.isArray(parsed.probedResults) && parsed.probedAt && (Date.now() - Number(parsed.probedAt) < PROBE_CACHE_TTL_MS)) {
+                    probedGroupSources = parsed.probedResults.filter(r => r && r.ok);
+                    probedGroupSourcesAt = Number(parsed.probedAt) || 0;
+                }
+            }
+        }
+    } catch {}
+}
+
+function persistProbedGroupSources(results) {
+    probedGroupSources = Array.isArray(results) ? results.filter(r => r && r.ok) : [];
+    probedGroupSources.sort(compareProbeByQuality);
+    probedGroupSourcesAt = Date.now();
+    try {
+        const raw = localStorage.getItem('currentGroupSources');
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object') {
+                parsed.probedResults = probedGroupSources;
+                parsed.probedAt = probedGroupSourcesAt;
+                localStorage.setItem('currentGroupSources', JSON.stringify(parsed));
             }
         }
     } catch {}
@@ -229,6 +361,20 @@ async function autoSwitchToNextSource(resumeSeconds = 0, reason = '线路卡顿'
         if (candidates.length === 0) {
             if (typeof showToast === 'function') showToast('已无其他可用备用源，请手动点击“切换资源”', 'warning');
             return false;
+        }
+
+        if (Array.isArray(probedGroupSources) && probedGroupSources.length > 0) {
+            const probeLookup = new Map(
+                probedGroupSources.map(r => [`${r.source_code}::${r.vod_id}`, r])
+            );
+            candidates = [...candidates].sort((a, b) => {
+                const pA = probeLookup.get(`${a.source_code}::${a.vod_id}`);
+                const pB = probeLookup.get(`${b.source_code}::${b.vod_id}`);
+                if (pA && pB) return compareProbeByQuality(pA, pB);
+                if (pA) return -1;
+                if (pB) return 1;
+                return 0;
+            });
         }
 
         const nextSrc = candidates[0];
@@ -423,9 +569,13 @@ function initializePageContent() {
     // 渲染源信息
     renderResourceInfoBar();
 
-    // 后台异步探测同片各源真实清晰度，填充画质下拉框
+    // 后台异步探测同片各源真实清晰度，填充画质下拉框（若 5 分钟内已有缓存直接复用）
     if (Array.isArray(currentGroupSources) && currentGroupSources.length > 1) {
-        probePlayerSourcesForQuality();
+        if (probedGroupSources.length > 0 && probedGroupSourcesAt && (Date.now() - probedGroupSourcesAt < PROBE_CACHE_TTL_MS)) {
+            populateQualitySelect(currentHls);
+        } else {
+            probePlayerSourcesForQuality();
+        }
     }
 
     // 更新集数信息
@@ -440,11 +590,6 @@ function initializePageContent() {
     // 更新排序按钮状态
     updateOrderButton();
 
-    // 添加对进度条的监听，确保点击准确跳转
-    setTimeout(() => {
-        setupProgressBarPreciseClicks();
-    }, 1000);
-
     // 添加键盘快捷键事件监听
     document.addEventListener('keydown', handleKeyboardShortcuts);
 
@@ -457,25 +602,6 @@ function initializePageContent() {
             saveCurrentProgress();
         }
     });
-
-    // 视频暂停时也保存
-    const waitForVideo = setInterval(() => {
-        if (art && art.video) {
-            art.video.addEventListener('pause', saveCurrentProgress);
-
-            // 新增：播放进度变化时节流保存
-            let lastSave = 0;
-            art.video.addEventListener('timeupdate', function() {
-                const now = Date.now();
-                if (now - lastSave > 5000) { // 每5秒最多保存一次
-                    saveCurrentProgress();
-                    lastSave = now;
-                }
-            });
-
-            clearInterval(waitForVideo);
-        }
-    }, 200);
 }
 
 // 处理键盘快捷键
@@ -599,8 +725,21 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
         return;
     }
 
-    // 销毁旧实例并清理看门狗定时器
+    // 销毁旧实例、清理看门狗定时器和事件监听
     clearWatchdogs();
+    if (slowLoadTimer) {
+        clearTimeout(slowLoadTimer);
+        slowLoadTimer = null;
+    }
+    if (playerAbortController) {
+        try { playerAbortController.abort(); } catch {}
+    }
+    if (mediaAbortController) {
+        try { mediaAbortController.abort(); } catch {}
+    }
+    playerAbortController = new AbortController();
+    mediaAbortController = new AbortController();
+    const playerSignal = playerAbortController.signal;
     outroTriggeredEpisodeIndex = -1;
     if (art) {
         art.destroy();
@@ -608,6 +747,9 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
     }
 
     const isProxiedUrl = videoUrl.startsWith(PROXY_URL) || videoUrl.includes('/proxy/');
+    const isAdapterStreamUrl = videoUrl.includes('/stream?');
+    const playbackMode = detectPlaybackType(videoUrl);
+    currentPlaybackMode = playbackMode;
     let proxyFallbackTriggered = hasTriedProxy;
 
     // 配置HLS.js选项
@@ -617,20 +759,22 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
         enableWorker: true,
         lowLatencyMode: false,
         backBufferLength: 90,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
-        maxBufferSize: 30 * 1000 * 1000,
+        maxBufferLength: 45,
+        maxMaxBufferLength: 90,
+        maxBufferSize: 80 * 1000 * 1000,
         maxBufferHole: 0.5,
+        fragLoadingTimeOut: 25000,
         fragLoadingMaxRetry: 4,
         fragLoadingMaxRetryTimeout: 32000,
         fragLoadingRetryDelay: 1000,
+        manifestLoadingTimeOut: 15000,
         manifestLoadingMaxRetry: 2,
         manifestLoadingRetryDelay: 1000,
         levelLoadingMaxRetry: 3,
         levelLoadingRetryDelay: 1000,
         startLevel: -1,
         capLevelToPlayerSize: false,
-        abrEwmaDefaultEstimate: 500000,
+        abrEwmaDefaultEstimate: 4000000,
         abrBandWidthFactor: 0.95,
         abrBandWidthUpFactor: 0.7,
         abrMaxWithRealBitrate: true,
@@ -644,7 +788,7 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
     art = new Artplayer({
         container: '#player',
         url: videoUrl,
-        type: 'm3u8',
+        type: playbackMode,
         title: currentVideoTitle,
         volume: 0.8,
         isLive: false,
@@ -675,14 +819,154 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
             crossOrigin: 'anonymous',
         },
         customType: {
+            direct: function (video, url) {
+                if (currentHls && currentHls.destroy) {
+                    try { currentHls.destroy(); } catch {}
+                    currentHls = null;
+                }
+                if (mediaAbortController) {
+                    try { mediaAbortController.abort(); } catch {}
+                }
+                mediaAbortController = new AbortController();
+                const mediaSignal = mediaAbortController.signal;
+                let playbackStarted = false;
+                let errorHandled = false;
+
+                video.addEventListener('playing', function () {
+                    playbackStarted = true;
+                    clearWatchdogs();
+                    if (slowLoadTimer) {
+                        clearTimeout(slowLoadTimer);
+                        slowLoadTimer = null;
+                    }
+                    document.getElementById('player-loading').style.display = 'none';
+                    document.getElementById('error').style.display = 'none';
+                }, { signal: mediaSignal });
+
+                video.addEventListener('loadedmetadata', function () {
+                    document.getElementById('player-loading').style.display = 'none';
+                    const detected = formatResolutionLabel(video.videoHeight);
+                    if (detected) {
+                        lastDetectedResolution = detected;
+                        updateQualityOptionResolutionSuffix();
+                    }
+                }, { signal: mediaSignal });
+
+                video.addEventListener('pause', saveCurrentProgress, { signal: mediaSignal });
+                let lastProgressSave = 0;
+                video.addEventListener('timeupdate', function () {
+                    const now = Date.now();
+                    if (now - lastProgressSave > 5000) {
+                        saveCurrentProgress();
+                        lastProgressSave = now;
+                    }
+                    if (video.currentTime > 1) {
+                        document.getElementById('error').style.display = 'none';
+                    }
+                    if (stallWatchdogTimer && video.readyState >= 3) {
+                        clearTimeout(stallWatchdogTimer);
+                        stallWatchdogTimer = null;
+                    }
+                    if (
+                        autoplayEnabled &&
+                        skipOutroSeconds > 0 &&
+                        outroTriggeredEpisodeIndex !== currentEpisodeIndex &&
+                        video.duration > skipOutroSeconds + 30 &&
+                        (video.duration - video.currentTime) <= skipOutroSeconds &&
+                        currentEpisodeIndex < currentEpisodes.length - 1
+                    ) {
+                        outroTriggeredEpisodeIndex = currentEpisodeIndex;
+                        if (typeof showToast === 'function') {
+                            showToast('已跳过片尾，自动播放下一集', 'info');
+                        }
+                        playNextEpisode();
+                    }
+                }, { signal: mediaSignal });
+
+                video.addEventListener('waiting', function () {
+                    if (video.paused || !autoFailoverEnabled || window.isSwitchingVideo) return;
+                    if (stallWatchdogTimer) clearTimeout(stallWatchdogTimer);
+                    stallWatchdogTimer = setTimeout(() => {
+                        if (!video.paused && video.readyState < 3 && autoFailoverEnabled) {
+                            autoSwitchToNextSource(video.currentTime || 0, '直链缓冲卡顿');
+                        }
+                    }, 12000);
+                }, { signal: mediaSignal });
+
+                video.addEventListener('error', function () {
+                    if (errorHandled || window.isSwitchingVideo) return;
+                    errorHandled = true;
+                    clearWatchdogs();
+                    if (!proxyFallbackTriggered && !isProxiedUrl && !isAdapterStreamUrl && /^https?:\/\//i.test(url)) {
+                        proxyFallbackTriggered = true;
+                        pendingResumeTime = video.currentTime || pendingResumeTime || 0;
+                        const proxyBuilder = window.ProxyAuth?.addAuthToProxyUrl
+                            ? window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(url))
+                            : Promise.resolve(PROXY_URL + encodeURIComponent(url));
+                        proxyBuilder.then(proxiedVideoUrl => {
+                            initPlayer(proxiedVideoUrl, true);
+                        }).catch(() => {
+                            if (autoFailoverEnabled) {
+                                autoSwitchToNextSource(pendingResumeTime || 0, '直链播放失败').then(switched => {
+                                    if (!switched) showError('直链视频播放失败（可能是浏览器不支持该编码格式，如 HEVC/MKV/DTS）');
+                                });
+                            } else {
+                                showError('直链视频播放失败（可能是浏览器不支持该编码格式）');
+                            }
+                        });
+                        return;
+                    }
+                    if (autoFailoverEnabled) {
+                        autoSwitchToNextSource(video.currentTime || pendingResumeTime || 0, '直链播放失败').then(switched => {
+                            if (!switched) showError('直链视频播放失败（可能是浏览器不支持该编码格式，如 HEVC/MKV/DTS）');
+                        });
+                    } else {
+                        showError('直链视频播放失败（可能是浏览器不支持该编码格式）');
+                    }
+                }, { signal: mediaSignal });
+
+                if (startupWatchdogTimer) clearTimeout(startupWatchdogTimer);
+                startupWatchdogTimer = setTimeout(() => {
+                    if (!playbackStarted && !window.isSwitchingVideo) {
+                        if (!proxyFallbackTriggered && !isProxiedUrl && !isAdapterStreamUrl && /^https?:\/\//i.test(url)) {
+                            proxyFallbackTriggered = true;
+                            const proxyBuilder = window.ProxyAuth?.addAuthToProxyUrl
+                                ? window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(url))
+                                : Promise.resolve(PROXY_URL + encodeURIComponent(url));
+                            proxyBuilder.then(proxiedVideoUrl => {
+                                initPlayer(proxiedVideoUrl, true);
+                            }).catch(() => {
+                                if (autoFailoverEnabled) {
+                                    autoSwitchToNextSource(pendingResumeTime || 0, '直链起播超时');
+                                }
+                            });
+                            return;
+                        }
+                        if (autoFailoverEnabled) {
+                            autoSwitchToNextSource(pendingResumeTime || 0, '直链起播超时');
+                        }
+                    }
+                }, 12000);
+
+                populateQualitySelect(null);
+                applyEnhanceMode();
+                video.src = url;
+                video.load();
+                video.play().catch(() => {});
+            },
             m3u8: function (video, url) {
-                // 清理之前的HLS实例
+                // 清理之前的HLS实例与旧 <video> 监听器（防止 art.switch 切集时重复绑定）
                 if (currentHls && currentHls.destroy) {
                     try {
                         currentHls.destroy();
                     } catch (e) {
                     }
                 }
+                if (mediaAbortController) {
+                    try { mediaAbortController.abort(); } catch {}
+                }
+                mediaAbortController = new AbortController();
+                const mediaSignal = mediaAbortController.signal;
 
                 // 创建新的HLS实例
                 const hls = new Hls(hlsConfig);
@@ -692,6 +976,9 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                 let errorDisplayed = false;
                 // 跟踪是否有错误发生
                 let errorCount = 0;
+                // 跟踪播放中途断流恢复次数
+                let midStreamNetRetries = 0;
+                let midStreamMediaRetries = 0;
                 // 跟踪视频是否开始播放
                 let playbackStarted = false;
                 // 跟踪视频是否出现bufferAppendError
@@ -701,9 +988,24 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                 video.addEventListener('playing', function () {
                     playbackStarted = true;
                     clearWatchdogs();
+                    if (slowLoadTimer) {
+                        clearTimeout(slowLoadTimer);
+                        slowLoadTimer = null;
+                    }
                     document.getElementById('player-loading').style.display = 'none';
                     document.getElementById('error').style.display = 'none';
-                });
+                }, { signal: mediaSignal });
+
+                // 暂停与节流进度保存绑定到当前媒体生命周期（切换源/重建播放器后依然生效）
+                video.addEventListener('pause', saveCurrentProgress, { signal: mediaSignal });
+                let lastProgressSave = 0;
+                video.addEventListener('timeupdate', function () {
+                    const now = Date.now();
+                    if (now - lastProgressSave > 5000) {
+                        saveCurrentProgress();
+                        lastProgressSave = now;
+                    }
+                }, { signal: mediaSignal });
 
                 // 播放中卡顿看门狗：连续缓冲 > 8 秒自动切换下一源
                 video.addEventListener('waiting', function () {
@@ -713,7 +1015,7 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                         if (!video.paused && video.readyState < 3 && autoFailoverEnabled) {
                             autoSwitchToNextSource(video.currentTime || 0, '线路缓冲卡顿');
                         }
-                    }, 8000);
+                    }, 12000);
                 });
 
                 // 监听视频进度事件 + 自动跳过片尾
@@ -770,15 +1072,13 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                 hls.attachMedia(video);
 
                 // enable airplay, from https://github.com/video-dev/hls.js/issues/5989
-                // 检查是否已存在source元素，如果存在则更新，不存在则创建
+                // 检查是否已存在source元素，使用当前剧集 url（而非外层 videoUrl）
                 let sourceElement = video.querySelector('source');
                 if (sourceElement) {
-                    // 更新现有source元素的URL
-                    sourceElement.src = videoUrl;
+                    sourceElement.src = url;
                 } else {
-                    // 创建新的source元素
                     sourceElement = document.createElement('source');
-                    sourceElement.src = videoUrl;
+                    sourceElement.src = url;
                     video.appendChild(sourceElement);
                 }
                 video.disableRemotePlayback = false;
@@ -802,7 +1102,7 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                         lastDetectedResolution = detected;
                         updateQualityOptionResolutionSuffix();
                     }
-                });
+                }, { signal: mediaSignal });
 
                 applyEnhanceMode();
 
@@ -813,65 +1113,120 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                     // 处理bufferAppendError
                     if (data.details === 'bufferAppendError') {
                         bufferAppendErrorCount++;
-                        // 如果视频已经开始播放，则忽略这个错误
-                        if (playbackStarted) {
-                            return;
-                        }
-
-                        // 如果出现多次bufferAppendError但视频未播放，尝试恢复
-                        if (bufferAppendErrorCount >= 3) {
+                        if (bufferAppendErrorCount >= 3 && !data.fatal) {
                             hls.recoverMediaError();
                         }
                     }
 
-                    // 如果是致命错误，且视频未播放
-                    if (data.fatal && !playbackStarted) {
-                        // 尝试恢复错误
+                    if (!data.fatal) return;
+
+                    const resumeFromFailover = (reason) => {
+                        const resumePos = video.currentTime || pendingResumeTime || 0;
+                        if (autoFailoverEnabled) {
+                            autoSwitchToNextSource(resumePos, reason).then(switched => {
+                                if (!switched) showError('视频源加载失败，请切换其他播放源');
+                            });
+                        } else {
+                            showError('视频源加载失败，请切换其他播放源');
+                        }
+                    };
+
+                    // 播放中途致命错误恢复（之前仅处理 !playbackStarted 导致中途断流永久卡死）
+                    if (playbackStarted) {
                         switch (data.type) {
                             case Hls.ErrorTypes.NETWORK_ERROR:
-                                if (!proxyFallbackTriggered && !isProxiedUrl && /^https?:\/\//i.test(url)) {
+                                if (midStreamNetRetries < 2) {
+                                    midStreamNetRetries++;
+                                    hls.startLoad();
+                                } else if (!proxyFallbackTriggered && !isProxiedUrl && /^https?:\/\//i.test(url)) {
                                     proxyFallbackTriggered = true;
+                                    pendingResumeTime = video.currentTime || 0;
                                     const proxyBuilder = window.ProxyAuth?.addAuthToProxyUrl
                                         ? window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(url))
                                         : Promise.resolve(PROXY_URL + encodeURIComponent(url));
                                     proxyBuilder.then(proxiedVideoUrl => {
-                                        console.warn('直连视频源失败，尝试通过内部代理播放...');
+                                        console.warn('播放中途直连断流，切换内部代理续播...');
                                         initPlayer(proxiedVideoUrl, true);
                                     }).catch(() => {
                                         if (!errorDisplayed) {
                                             errorDisplayed = true;
-                                            showError('视频源加载失败（可能被跨域拦截或已失效）');
+                                            resumeFromFailover('播放中途断流');
                                         }
                                     });
-                                } else if (errorCount <= 2) {
-                                    hls.startLoad();
                                 } else if (!errorDisplayed) {
                                     errorDisplayed = true;
-                                    if (autoFailoverEnabled) {
-                                        autoSwitchToNextSource(video.currentTime || pendingResumeTime || 0, '线路不可用').then(switched => {
-                                            if (!switched) showError('视频源加载失败，请切换其他播放源');
-                                        });
-                                    } else {
-                                        showError('视频源加载失败，请切换其他播放源');
-                                    }
+                                    resumeFromFailover('播放中途断流');
                                 }
                                 break;
                             case Hls.ErrorTypes.MEDIA_ERROR:
-                                hls.recoverMediaError();
+                                if (midStreamMediaRetries < 2) {
+                                    midStreamMediaRetries++;
+                                    hls.recoverMediaError();
+                                } else if (!errorDisplayed) {
+                                    errorDisplayed = true;
+                                    resumeFromFailover('解码错误');
+                                }
                                 break;
                             default:
-                                // 仅在多次恢复尝试后显示错误
-                                if (errorCount > 3 && !errorDisplayed) {
+                                if (!errorDisplayed) {
                                     errorDisplayed = true;
-                                    showError('视频加载失败，可能是格式不兼容或源不可用');
+                                    resumeFromFailover('播放异常中断');
                                 }
                                 break;
                         }
+                        return;
+                    }
+
+                    // 起播前致命错误
+                    switch (data.type) {
+                        case Hls.ErrorTypes.NETWORK_ERROR:
+                            if (!proxyFallbackTriggered && !isProxiedUrl && /^https?:\/\//i.test(url)) {
+                                proxyFallbackTriggered = true;
+                                const proxyBuilder = window.ProxyAuth?.addAuthToProxyUrl
+                                    ? window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(url))
+                                    : Promise.resolve(PROXY_URL + encodeURIComponent(url));
+                                proxyBuilder.then(proxiedVideoUrl => {
+                                    console.warn('直连视频源失败，尝试通过内部代理播放...');
+                                    initPlayer(proxiedVideoUrl, true);
+                                }).catch(() => {
+                                    if (!errorDisplayed) {
+                                        errorDisplayed = true;
+                                        showError('视频源加载失败（可能被跨域拦截或已失效）');
+                                    }
+                                });
+                            } else if (errorCount <= 2) {
+                                hls.startLoad();
+                            } else if (!errorDisplayed) {
+                                errorDisplayed = true;
+                                resumeFromFailover('线路不可用');
+                            }
+                            break;
+                        case Hls.ErrorTypes.MEDIA_ERROR:
+                            if (midStreamMediaRetries < 2) {
+                                midStreamMediaRetries++;
+                                hls.recoverMediaError();
+                            } else if (!errorDisplayed) {
+                                errorDisplayed = true;
+                                resumeFromFailover('解码错误');
+                            }
+                            break;
+                        default:
+                            if (errorCount > 3 && !errorDisplayed) {
+                                errorDisplayed = true;
+                                showError('视频加载失败，可能是格式不兼容或源不可用');
+                            }
+                            break;
                     }
                 });
 
-                // 监听分段加载事件
+                // 监听分段加载事件（重置中途重试计数并清理慢加载提示计时器）
                 hls.on(Hls.Events.FRAG_LOADED, function () {
+                    midStreamNetRetries = 0;
+                    midStreamMediaRetries = 0;
+                    if (slowLoadTimer) {
+                        clearTimeout(slowLoadTimer);
+                        slowLoadTimer = null;
+                    }
                     document.getElementById('player-loading').style.display = 'none';
                 });
 
@@ -934,9 +1289,16 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
         }
     }
 
-    // 播放器加载完成后初始隐藏工具栏
+    // 播放器加载完成后初始隐藏工具栏并仅绑定一次双击全屏
     art.on('ready', () => {
         hideControls();
+        if (art && art.video) {
+            art.video.addEventListener('dblclick', () => {
+                if (!art) return;
+                art.fullscreen = !art.fullscreen;
+                art.play();
+            }, { signal: playerSignal });
+        }
     });
 
     // 全屏 Web 模式处理
@@ -992,9 +1354,6 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
             }
         }
 
-        // 设置进度条点击监听
-        setupProgressBarPreciseClicks();
-
         // 视频加载成功后，在稍微延迟后将其添加到观看历史
         setTimeout(saveToHistory, 3000);
 
@@ -1040,19 +1399,9 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
         }
     });
 
-    // 添加双击全屏支持
-    art.on('video:playing', () => {
-        // 绑定双击事件到视频容器
-        if (art.video) {
-            art.video.addEventListener('dblclick', () => {
-                art.fullscreen = !art.fullscreen;
-                art.play();
-            });
-        }
-    });
-
     // 10秒后如果仍在加载，但不立即显示错误
-    setTimeout(function () {
+    slowLoadTimer = setTimeout(function () {
+        slowLoadTimer = null;
         // 如果视频已经播放开始，则不显示错误
         if (art && art.video && art.video.currentTime > 0) {
             return;
@@ -1093,24 +1442,74 @@ class CustomHlsJsLoader extends Hls.DefaultConfig.loader {
     }
 }
 
-// 过滤可疑的广告内容
-function filterAdsFromM3U8(m3u8Content, strictMode = false) {
+// 智能过滤切片广告：仅移除插入在正片中间、总时长 <= 45s 且分片目录/域名与主正片不一致的短 discontinuity 块
+function filterAdsFromM3U8(m3u8Content) {
     if (!m3u8Content) return '';
+    if (!m3u8Content.includes('#EXT-X-DISCONTINUITY')) return m3u8Content;
 
-    // 按行分割M3U8内容
+    const getDirSignature = (uri) => {
+        const clean = String(uri || '').trim().split('?')[0];
+        const idx = clean.lastIndexOf('/');
+        return idx > 0 ? clean.slice(0, idx) : clean;
+    };
+
     const lines = m3u8Content.split('\n');
-    const filteredLines = [];
+    const blocks = [];
+    let current = [];
+    for (const raw of lines) {
+        const line = raw.trim();
+        if (line === '#EXT-X-DISCONTINUITY') {
+            blocks.push(current);
+            current = [];
+        } else {
+            current.push(raw);
+        }
+    }
+    blocks.push(current);
 
-    for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
+    if (blocks.length < 3) return m3u8Content;
 
-        // 只过滤#EXT-X-DISCONTINUITY标识
-        if (!line.includes('#EXT-X-DISCONTINUITY')) {
-            filteredLines.push(line);
+    // 统计各块时长与分片目录签名
+    const sigCounts = new Map();
+    const meta = blocks.map(blk => {
+        let dur = 0;
+        const sigs = [];
+        for (const raw of blk) {
+            const l = raw.trim();
+            if (l.startsWith('#EXTINF:')) {
+                const m = l.match(/#EXTINF:([0-9.]+)/);
+                if (m) dur += parseFloat(m[1]) || 0;
+            } else if (l && !l.startsWith('#')) {
+                const sig = getDirSignature(l);
+                sigs.push(sig);
+                sigCounts.set(sig, (sigCounts.get(sig) || 0) + 1);
+            }
+        }
+        return { dur, sigs };
+    });
+
+    let dominantSig = '';
+    let maxCount = 0;
+    for (const [sig, count] of sigCounts.entries()) {
+        if (count > maxCount) {
+            maxCount = count;
+            dominantSig = sig;
         }
     }
 
-    return filteredLines.join('\n');
+    const keptBlocks = [];
+    for (let i = 0; i < blocks.length; i++) {
+        const m = meta[i];
+        const isInterior = i > 0 && i < blocks.length - 1;
+        const isDifferentDir = dominantSig && m.sigs.length > 0 && m.sigs.every(s => s !== dominantSig);
+        if (isInterior && m.dur > 0 && m.dur <= 45 && isDifferentDir) {
+            // 丢弃疑似插入广告块（及其成对 discontinuity 边界）
+            continue;
+        }
+        keptBlocks.push(blocks[i]);
+    }
+
+    return keptBlocks.map(b => b.join('\n')).join('\n#EXT-X-DISCONTINUITY\n');
 }
 
 
@@ -1237,15 +1636,23 @@ function getHighestHlsLevelIndex(hls) {
 function updateQualityOptionResolutionSuffix() {
     const select = document.getElementById('qualitySelect');
     if (!select) return;
-    const suffix = lastDetectedResolution ? ` (${lastDetectedResolution})` : '';
+    let brText = '';
+    if (Array.isArray(probedGroupSources) && probedGroupSources.length > 0) {
+        const curParams = new URLSearchParams(window.location.search);
+        const curSrc = curParams.get('source') || '';
+        const curVid = curParams.get('id') || '';
+        const matched = probedGroupSources.find(
+            s => String(s.source_code) === String(curSrc) && String(s.vod_id) === String(curVid)
+        );
+        if (matched) brText = formatPlayerBitrate(matched);
+    }
+    const parts = [lastDetectedResolution, brText].filter(Boolean);
+    const suffix = parts.length > 0 ? ` (${parts.join(' · ')})` : '';
     const highestOpt = select.querySelector('option[value="highest"]');
     const autoOpt = select.querySelector('option[value="auto"]');
     if (highestOpt) highestOpt.textContent = `画质: 最高优先${select.value === 'highest' ? suffix : ''}`;
     if (autoOpt) autoOpt.textContent = `画质: 自动${select.value === 'auto' ? suffix : ''}`;
 }
-
-let probedGroupSources = [];
-let playerSourceProbeRunning = false;
 
 async function probePlayerSourcesForQuality() {
     if (playerSourceProbeRunning || !Array.isArray(currentGroupSources) || currentGroupSources.length < 2) return;
@@ -1283,8 +1690,44 @@ async function probePlayerSourcesForQuality() {
         });
         if (!probeResp.ok) return;
         const probeData = await probeResp.json();
-        probedGroupSources = (probeData.results || []).filter(r => r.ok);
+        persistProbedGroupSources(probeData.results || []);
         populateQualitySelect(currentHls);
+
+        // 若为最高画质偏好且未手动锁定源：发现显著更高码率源时自动升级一次
+        const pref = localStorage.getItem('preferredQuality') || 'highest';
+        if (
+            pref === 'highest' &&
+            !manualSourceLocked &&
+            !autoUpgradedBitrate &&
+            !isAutoSwitching &&
+            probedGroupSources.length > 0
+        ) {
+            const curParams = new URLSearchParams(window.location.search);
+            const curSrc = curParams.get('source') || '';
+            const curVid = curParams.get('id') || '';
+            const best = probedGroupSources[0];
+            const isDifferent = best && (
+                String(best.source_code) !== String(curSrc) ||
+                String(best.vod_id) !== String(curVid)
+            );
+            const curTime = art?.video?.currentTime || 0;
+            if (isDifferent && curTime < 15) {
+                const curProbe = probedGroupSources.find(
+                    s => String(s.source_code) === String(curSrc) && String(s.vod_id) === String(curVid)
+                );
+                const curScore = curProbe ? getProbeQualityScore(curProbe) : 0;
+                const bestScore = getProbeQualityScore(best);
+                if (bestScore >= Math.max(curScore * 1.5, curScore + 1200)) {
+                    autoUpgradedBitrate = true;
+                    pendingResumeTime = curTime > 3 ? curTime : 0;
+                    const desc = [best.resolution, formatPlayerBitrate(best)].filter(Boolean).join(' · ');
+                    if (typeof showToast === 'function') {
+                        showToast(`发现更高码率源「${best.source_name}」${desc ? ` (${desc})` : ''}，正在自动切换...`, 'info');
+                    }
+                    switchToResource(best.source_code, best.vod_id, true);
+                }
+            }
+        }
     } catch {
         // 忽略探测异常
     } finally {
@@ -1303,6 +1746,7 @@ function getResBadgeClass(resolution) {
 function populateQualitySelect(hls) {
     const select = document.getElementById('qualitySelect');
     if (!select) return;
+    const prevVal = select.value;
     const savedPref = localStorage.getItem('preferredQuality') || 'highest';
     preferredQuality = savedPref;
 
@@ -1331,14 +1775,21 @@ function populateQualitySelect(hls) {
         probedGroupSources.forEach(s => {
             const isCur = String(s.source_code) === String(curSrc) && String(s.vod_id) === String(curVid);
             const resText = s.resolution || '标清/未知';
+            const brText = formatPlayerBitrate(s);
             const tail = isCur ? '当前' : `${s.ms}ms`;
-            html += `<option value="src::${escapePlayerHtml(s.source_code)}::${escapePlayerHtml(s.vod_id)}">${escapePlayerHtml(resText)} · ${escapePlayerHtml(s.source_name)} (${tail})</option>`;
+            html += `<option value="src::${escapePlayerHtml(s.source_code)}::${escapePlayerHtml(s.vod_id)}">${escapePlayerHtml(resText)}${brText ? ' · ' + escapePlayerHtml(brText) : ''} · ${escapePlayerHtml(s.source_name)} (${tail})</option>`;
         });
         html += `</optgroup>`;
     }
 
     select.innerHTML = html;
-    select.value = (savedPref === 'auto') ? 'auto' : 'highest';
+    // 若用户已手动选定某档位/源且仍存在于选项中，保留其选择
+    const isManualChoice = prevVal && (/^\d+$/.test(prevVal) || prevVal.startsWith('src::'));
+    if (isManualChoice && Array.from(select.options).some(opt => opt.value === prevVal)) {
+        select.value = prevVal;
+    } else {
+        select.value = (savedPref === 'auto') ? 'auto' : 'highest';
+    }
     updateQualityOptionResolutionSuffix();
 }
 
@@ -1421,6 +1872,14 @@ function formatEpisodeButtonLabel(realIndex, labels, isVariety) {
     if (!raw) return `${realIndex + 1}`;
     const numMatch = raw.match(/^第?\s*0*(\d+)\s*集?$/);
     if (numMatch) return String(parseInt(numMatch[1], 10));
+    const seMatch = raw.match(/S0*(\d{1,2})\s*E0*(\d{1,4})/i);
+    if (seMatch) {
+        const s = parseInt(seMatch[1], 10);
+        const e = parseInt(seMatch[2], 10);
+        return s > 1 ? `S${String(s).padStart(2, '0')}E${String(e).padStart(2, '0')}` : String(e);
+    }
+    const epMatch = raw.match(/(?:^|[\s._\-\[\(])E[Pp]?0*(\d{1,4})(?:$|[\s._\-\]\)])/i);
+    if (epMatch) return String(parseInt(epMatch[1], 10));
     return raw;
 }
 
@@ -1631,8 +2090,6 @@ function playEpisode(index) {
     currentVideoUrl = url;
     videoHasEnded = false; // 重置视频结束标志
 
-    clearVideoProgress();
-
     // 更新URL参数（不刷新页面）
     const currentUrl = new URL(window.location.href);
     currentUrl.searchParams.set('index', index);
@@ -1640,7 +2097,8 @@ function playEpisode(index) {
     currentUrl.searchParams.delete('position');
     window.history.replaceState({}, '', currentUrl.toString());
 
-    if (isWebkit) {
+    const nextMode = detectPlaybackType(url);
+    if (isWebkit || nextMode !== currentPlaybackMode || nextMode === 'direct') {
         initPlayer(url);
     } else {
         art.switch = url;
@@ -1708,75 +2166,6 @@ function updateOrderButton() {
     if (orderText && orderIcon) {
         orderText.textContent = episodesReversed ? '正序排列' : '倒序排列';
         orderIcon.style.transform = episodesReversed ? 'rotate(180deg)' : '';
-    }
-}
-
-// 设置进度条准确点击处理
-function setupProgressBarPreciseClicks() {
-    // 查找DPlayer的进度条元素
-    const progressBar = document.querySelector('.dplayer-bar-wrap');
-    if (!progressBar || !art || !art.video) return;
-
-    // 移除可能存在的旧事件监听器
-    progressBar.removeEventListener('mousedown', handleProgressBarClick);
-
-    // 添加新的事件监听器
-    progressBar.addEventListener('mousedown', handleProgressBarClick);
-
-    // 在移动端也添加触摸事件支持
-    progressBar.removeEventListener('touchstart', handleProgressBarTouch);
-    progressBar.addEventListener('touchstart', handleProgressBarTouch);
-
-    // 处理进度条点击
-    function handleProgressBarClick(e) {
-        if (!art || !art.video) return;
-
-        // 计算点击位置相对于进度条的比例
-        const rect = e.currentTarget.getBoundingClientRect();
-        const percentage = (e.clientX - rect.left) / rect.width;
-
-        // 计算点击位置对应的视频时间
-        const duration = art.video.duration;
-        let clickTime = percentage * duration;
-
-        // 处理视频接近结尾的情况
-        if (duration - clickTime < 1) {
-            // 如果点击位置非常接近结尾，稍微往前移一点
-            clickTime = Math.min(clickTime, duration - 1.5);
-
-        }
-
-        // 记录用户点击的位置
-        userClickedPosition = clickTime;
-
-        // 阻止默认事件传播，避免DPlayer内部逻辑将视频跳至末尾
-        e.stopPropagation();
-
-        // 直接设置视频时间
-        art.seek(clickTime);
-    }
-
-    // 处理移动端触摸事件
-    function handleProgressBarTouch(e) {
-        if (!art || !art.video || !e.touches[0]) return;
-
-        const touch = e.touches[0];
-        const rect = e.currentTarget.getBoundingClientRect();
-        const percentage = (touch.clientX - rect.left) / rect.width;
-
-        const duration = art.video.duration;
-        let clickTime = percentage * duration;
-
-        // 处理视频接近结尾的情况
-        if (duration - clickTime < 1) {
-            clickTime = Math.min(clickTime, duration - 1.5);
-        }
-
-        // 记录用户点击的位置
-        userClickedPosition = clickTime;
-
-        e.stopPropagation();
-        art.seek(clickTime);
     }
 }
 
@@ -1952,6 +2341,25 @@ function saveCurrentProgress() {
     };
     try {
         localStorage.setItem(progressKey, JSON.stringify(progressData));
+        // 限制 videoProgress_* 条目上限为 50，淘汰最旧记录
+        try {
+            const keys = [];
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (k && k.startsWith('videoProgress_')) {
+                    let ts = 0;
+                    try { ts = Number(JSON.parse(localStorage.getItem(k) || '{}').timestamp) || 0; } catch {}
+                    keys.push({ k, ts });
+                }
+            }
+            if (keys.length > 50) {
+                keys.sort((a, b) => a.ts - b.ts);
+                const toRemove = keys.length - 50;
+                for (let i = 0; i < toRemove; i++) {
+                    localStorage.removeItem(keys[i].k);
+                }
+            }
+        } catch {}
         // --- 新增：同步更新 viewingHistory 中的进度 ---
         try {
             const historyRaw = localStorage.getItem('viewingHistory');
@@ -1989,6 +2397,8 @@ function setupLongPressSpeedControl() {
     if (!art || !art.video) return;
 
     const playerElement = document.getElementById('player');
+    if (!playerElement) return;
+    const gestureSignal = playerAbortController ? playerAbortController.signal : undefined;
     let longPressTimer = null;
     let originalPlaybackRate = 1.0;
     let isLongPress = false;
@@ -1996,10 +2406,9 @@ function setupLongPressSpeedControl() {
     let touchStartY = 0;
     let gestureMode = null; // 'seek' | 'volume' | 'brightness'
     let startVolume = 0.8;
-    let startBrightness = 1.0;
+    let startBrightness = currentBrightness;
     let startSeekTime = 0;
     let pendingSeekTime = null;
-    let currentBrightness = 1.0;
 
     function showSpeedHint(speed) {
         showShortcutHint(`${speed}倍速`, 'right');
@@ -2007,18 +2416,11 @@ function setupLongPressSpeedControl() {
 
     playerElement.oncontextmenu = () => {
         const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-        if (isMobile) {
-            const dplayerMenu = document.querySelector(".dplayer-menu");
-            const dplayerMask = document.querySelector(".dplayer-mask");
-            if (dplayerMenu) dplayerMenu.style.display = "none";
-            if (dplayerMask) dplayerMask.style.display = "none";
-            return false;
-        }
-        return true;
+        return !isMobile;
     };
 
     playerElement.addEventListener('touchstart', function (e) {
-        if (!e.touches || e.touches.length !== 1) return;
+        if (!e.touches || e.touches.length !== 1 || !art || !art.video) return;
         const touch = e.touches[0];
         touchStartX = touch.clientX;
         touchStartY = touch.clientY;
@@ -2031,7 +2433,7 @@ function setupLongPressSpeedControl() {
         if (!art.video.paused) {
             originalPlaybackRate = art.video.playbackRate;
             longPressTimer = setTimeout(() => {
-                if (gestureMode || art.video.paused) {
+                if (gestureMode || !art || !art.video || art.video.paused) {
                     clearTimeout(longPressTimer);
                     longPressTimer = null;
                     return;
@@ -2041,10 +2443,10 @@ function setupLongPressSpeedControl() {
                 showSpeedHint(3.0);
             }, 500);
         }
-    }, { passive: true });
+    }, { passive: true, signal: gestureSignal });
 
     playerElement.addEventListener('touchmove', function (e) {
-        if (!e.touches || e.touches.length !== 1) return;
+        if (!e.touches || e.touches.length !== 1 || !art || !art.video) return;
         const touch = e.touches[0];
         const dx = touch.clientX - touchStartX;
         const dy = touch.clientY - touchStartY;
@@ -2084,55 +2486,57 @@ function setupLongPressSpeedControl() {
         } else if (gestureMode === 'brightness') {
             const nextBri = Math.max(0.4, Math.min(1.0, startBrightness - (dy / 220)));
             currentBrightness = nextBri;
-            art.video.style.filter = `brightness(${nextBri.toFixed(2)})`;
+            // 通过 CSS 变量叠加亮度，避免覆盖画质增强 filter
+            playerElement.style.setProperty('--video-brightness', nextBri.toFixed(2));
             showShortcutHint(`亮度 ${Math.round(nextBri * 100)}%`, dy < 0 ? 'up' : 'down');
         }
-    }, { passive: false });
+    }, { passive: false, signal: gestureSignal });
 
     playerElement.addEventListener('touchend', function (e) {
         if (longPressTimer) {
             clearTimeout(longPressTimer);
             longPressTimer = null;
         }
-        if (isLongPress) {
+        if (isLongPress && art && art.video) {
             art.video.playbackRate = originalPlaybackRate;
             isLongPress = false;
             showSpeedHint(originalPlaybackRate);
             e.preventDefault();
             return;
         }
-        if (gestureMode === 'seek' && pendingSeekTime !== null) {
+        if (gestureMode === 'seek' && pendingSeekTime !== null && art) {
             art.seek(pendingSeekTime);
             pendingSeekTime = null;
         }
         gestureMode = null;
-    });
+    }, { signal: gestureSignal });
 
     playerElement.addEventListener('touchcancel', function () {
         if (longPressTimer) {
             clearTimeout(longPressTimer);
             longPressTimer = null;
         }
-        if (isLongPress) {
+        if (isLongPress && art && art.video) {
             art.video.playbackRate = originalPlaybackRate;
             isLongPress = false;
         }
         gestureMode = null;
         pendingSeekTime = null;
-    });
+    }, { signal: gestureSignal });
 
     // 视频暂停时取消长按状态
-    art.video.addEventListener('pause', function () {
-        if (isLongPress) {
-            art.video.playbackRate = originalPlaybackRate;
-            isLongPress = false;
-        }
-
-        if (longPressTimer) {
-            clearTimeout(longPressTimer);
-            longPressTimer = null;
-        }
-    });
+    if (art && art.video) {
+        art.video.addEventListener('pause', function () {
+            if (isLongPress && art && art.video) {
+                art.video.playbackRate = originalPlaybackRate;
+                isLongPress = false;
+            }
+            if (longPressTimer) {
+                clearTimeout(longPressTimer);
+                longPressTimer = null;
+            }
+        }, { signal: gestureSignal });
+    }
 }
 
 // 清除视频进度记录
@@ -2223,7 +2627,7 @@ function renderResourceInfoBar() {
 
     container.innerHTML = `
       <div class="resource-info-bar-left flex">
-        <span>${resourceName}</span>
+        <span>${escapePlayerHtml(resourceName)}</span>
         <span class="resource-info-bar-videos">${currentEpisodes.length} 个视频</span>
       </div>
       <button class="resource-switch-btn flex" id="switchResourceBtn" onclick="showSwitchResourceModal()">
@@ -2424,10 +2828,16 @@ async function showSwitchResourceModal() {
         };
     }));
 
-    // 3. 批量调用 /edge/probe 获取真实可用性、清晰度与 CORS 状态
+    // 3. 复用 5 分钟内已有探测缓存，仅为未探测源调用 /edge/probe
     const probeMap = new Map();
-    const withUrls = detailList.filter(d => d.firstUrl);
-    if (withUrls.length > 0) {
+    const isCacheFresh = probedGroupSourcesAt && (Date.now() - probedGroupSourcesAt < PROBE_CACHE_TTL_MS);
+    if (isCacheFresh) {
+        for (const r of probedGroupSources) {
+            probeMap.set(`${r.source_code}::${r.vod_id}`, r);
+        }
+    }
+    const missingProbe = detailList.filter(d => d.firstUrl && !probeMap.has(`${d.entry.source_code}::${d.entry.vod_id}`));
+    if (missingProbe.length > 0) {
         try {
             const probeUrl = window.ProxyAuth?.addAuthToProxyUrl
                 ? await window.ProxyAuth.addAuthToProxyUrl('/edge/probe')
@@ -2436,7 +2846,7 @@ async function showSwitchResourceModal() {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    candidates: withUrls.map(d => ({
+                    candidates: missingProbe.map(d => ({
                         source_code: d.entry.source_code,
                         source_name: d.entry.source_name,
                         vod_id: d.entry.vod_id,
@@ -2449,6 +2859,7 @@ async function showSwitchResourceModal() {
                 for (const r of (probeData.results || [])) {
                     probeMap.set(`${r.source_code}::${r.vod_id}`, r);
                 }
+                persistProbedGroupSources(Array.from(probeMap.values()));
             }
         } catch {}
     }
@@ -2466,9 +2877,7 @@ async function showSwitchResourceModal() {
         const okB = pB ? (pB.ok ? 1 : 0) : (b.firstUrl ? 1 : 0);
         if (okB !== okA) return okB - okA;
         if (pA && pB) {
-            if ((pB.resolutionRank || 0) !== (pA.resolutionRank || 0)) return (pB.resolutionRank || 0) - (pA.resolutionRank || 0);
-            if (pA.corsOk !== pB.corsOk) return pA.corsOk ? -1 : 1;
-            return (pA.ms >= 0 ? pA.ms : 99999) - (pB.ms >= 0 ? pB.ms : 99999);
+            return compareProbeByQuality(pA, pB);
         }
         return a.apiMs - b.apiMs;
     });
@@ -2497,6 +2906,10 @@ async function showSwitchResourceModal() {
         const resBadge = (probe && probe.ok && probe.resolution)
             ? `<span class="res-badge ${getResBadgeClass(probe.resolution)}">${escapePlayerHtml(probe.resolution)}</span>`
             : '';
+        const brText = (probe && probe.ok) ? formatPlayerBitrate(probe) : '';
+        const brBadge = brText
+            ? `<span class="res-badge ${getBitrateBadgeClass(probe)}">${escapePlayerHtml(brText)}</span>`
+            : '';
         const corsBadge = (probe && probe.ok)
             ? `<span class="text-[10px] px-1 py-0.5 rounded" style="background:${probe.corsOk ? 'rgba(16,185,129,0.2)' : 'rgba(245,158,11,0.2)'}; color:${probe.corsOk ? '#6ee7b7' : '#fcd34d'};">${probe.corsOk ? '直连' : '代理'}</span>`
             : '';
@@ -2512,6 +2925,7 @@ async function showSwitchResourceModal() {
                     <div class="absolute top-1.5 right-1.5 flex flex-col items-end gap-1">
                         ${statusBadge}
                         ${resBadge}
+                        ${brBadge}
                     </div>
                     ${isCurrentSource ? `
                         <div class="absolute inset-0 flex items-center justify-center" style="background: rgba(0,0,0,0.45);">
@@ -2539,6 +2953,8 @@ async function switchToResource(sourceKey, vodId, isAuto = false) {
     const modal = document.getElementById('modal');
     if (modal) modal.classList.add('hidden');
     if (!isAuto) {
+        manualSourceLocked = true;
+        autoUpgradedBitrate = true;
         pendingResumeTime = (art && art.video && art.video.currentTime > 5) ? art.video.currentTime : 0;
         showLoading();
     }

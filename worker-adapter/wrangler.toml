@@ -26,5 +26,19 @@ FILTER_ADULT = "true"
 # UPSTREAM_NAME = "示例源"
 # UPSTREAM_REFERER = "https://example.com/"
 
-# 多源/自定义映射模式（推荐使用 wrangler secret put 配置 AUTH_TOKEN / STREAM_SECRET）
-# UPSTREAMS_JSON = '{"xml1":{"name":"XML源","type":"maccms-xml","url":"https://example.com/api.php/provide/vod/from/m3u8/at/xml/"},"custom1":{"name":"自定义JSON","type":"json-map","searchUrl":"https://api.example.com/search?q={wd}&page={pg}","detailUrl":"https://api.example.com/detail/{id}","listPath":"data.items","detailPath":"data","fields":{"id":"id","name":"title","pic":"cover","year":"year","type":"category","remarks":"badge","content":"summary","episodesPath":"episodes","episodeName":"label","episodeUrl":"src"}},"mix":{"name":"聚合源","type":"aggregate","sources":["xml1","custom1"]}}'
+# 多源/自定义映射模式（推荐使用 wrangler secret put 配置 AUTH_TOKEN / STREAM_SECRET / QUARK_COOKIE）
+# 夸克网盘会员零 NAS 直连模式：只需执行
+#   npx wrangler secret put QUARK_COOKIE
+# 即可自动挂载到 /s/quark 与 /api（可选变量）：
+# QUARK_ROOT_FID = "0"
+# QUARK_PLAY_MODE = "auto" # auto（默认：4K/2K转码HLS优先，失败回退原画）| hls | raw（原画直链优先）
+# QUARK_NAME = "夸克网盘"
+# 全网夸克盘搜 + 播放时自动静默转存到缓存目录 + 自动清理旧缓存：
+# QUARK_PANSOU_ENABLED = "true" # 设为 true 后 /s/quark 会同时搜个人网盘 + 全网夸克 4K 分享（独立入口 /s/quark-pansou 始终可用）
+# QUARK_CACHE_DIR = "LibreTV缓存"
+# QUARK_CACHE_MAX_ITEMS = "15"
+# QUARK_TG_CHANNELS = "Quark_Movies,yunpanx,gotopan,Aliyun_4K_Movies,tgsearchers7,baicaoZY,PanjClub"
+# PANSOU_URLS = "https://your-pansou.example/api/search" # 可选：接入自建 fish2018/pansou API
+#
+# AList / OpenList / Emby / Jellyfin 示例（建议通过 secret 配置 ALIST_TOKEN / ALIST_PASSWORD / EMBY_API_KEY）：
+# UPSTREAMS_JSON = '{"quark":{"name":"夸克4K","type":"quark","playMode":"auto"},"pan":{"name":"OpenList","type":"openlist","url":"https://pan.example.com","rootPath":"/夸克"},"emby":{"name":"Emby媒体库","type":"emby","url":"https://emby.example.com","playMode":"direct"}}'

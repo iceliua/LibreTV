@@ -10,45 +10,72 @@ let cachedPasswordHash = null;
  * 获取当前会话的密码哈希
  */
 async function getPasswordHash() {
-    if (cachedPasswordHash) {
+    const envHash = (window.__ENV__ && window.__ENV__.PASSWORD) ? String(window.__ENV__.PASSWORD) : '';
+
+    if (cachedPasswordHash && (!envHash || cachedPasswordHash === envHash)) {
         return cachedPasswordHash;
     }
     
-    // 1. 优先从已存储的代理鉴权哈希获取
+    // 1. 优先从已存储的代理鉴权哈希获取（若服务端密码变更则自动刷新）
     const storedHash = localStorage.getItem('proxyAuthHash');
     if (storedHash) {
-        cachedPasswordHash = storedHash;
-        return storedHash;
+        if (!envHash || storedHash === envHash) {
+            cachedPasswordHash = storedHash;
+            return storedHash;
+        }
+        localStorage.removeItem('proxyAuthHash');
+        cachedPasswordHash = null;
     }
     
-    // 2. 尝试从密码验证状态获取（password.js 验证后存储的哈希）
-    const passwordVerified = localStorage.getItem('passwordVerified');
-    const storedPasswordHash = localStorage.getItem('passwordHash');
-    if (passwordVerified === 'true' && storedPasswordHash) {
-        localStorage.setItem('proxyAuthHash', storedPasswordHash);
-        cachedPasswordHash = storedPasswordHash;
-        return storedPasswordHash;
+    // 2. 尝试从密码验证状态获取（兼容 JSON 格式与旧字符串格式）
+    const passwordVerifiedRaw = localStorage.getItem('passwordVerified');
+    if (passwordVerifiedRaw) {
+        if (passwordVerifiedRaw === 'true') {
+            const storedPasswordHash = localStorage.getItem('passwordHash');
+            if (storedPasswordHash && (!envHash || storedPasswordHash === envHash)) {
+                localStorage.setItem('proxyAuthHash', storedPasswordHash);
+                cachedPasswordHash = storedPasswordHash;
+                return storedPasswordHash;
+            }
+        } else {
+            try {
+                const parsed = JSON.parse(passwordVerifiedRaw);
+                if (parsed && parsed.verified && parsed.passwordHash && (!envHash || parsed.passwordHash === envHash)) {
+                    localStorage.setItem('proxyAuthHash', parsed.passwordHash);
+                    cachedPasswordHash = parsed.passwordHash;
+                    return parsed.passwordHash;
+                }
+            } catch {}
+        }
     }
     
-    // 3. 尝试从用户输入的密码生成哈希
+    // 3. 尝试从用户输入的密码生成哈希（HTTP 下回退 window._jsSha256）
     const userPassword = localStorage.getItem('userPassword');
     if (userPassword) {
         try {
-            // 动态导入 sha256 函数
-            const { sha256 } = await import('./sha256.js');
-            const hash = await sha256(userPassword);
-            localStorage.setItem('proxyAuthHash', hash);
-            cachedPasswordHash = hash;
-            return hash;
+            let hash = '';
+            try {
+                const { sha256 } = await import('./sha256.js');
+                hash = await sha256(userPassword);
+            } catch {
+                if (typeof window._jsSha256 === 'function') {
+                    hash = window._jsSha256(userPassword);
+                }
+            }
+            if (hash) {
+                localStorage.setItem('proxyAuthHash', hash);
+                cachedPasswordHash = hash;
+                return hash;
+            }
         } catch (error) {
             console.error('生成密码哈希失败:', error);
         }
     }
     
-    // 4. 如果用户没有设置密码，尝试使用环境变量中的密码哈希
-    if (window.__ENV__ && window.__ENV__.PASSWORD) {
-        cachedPasswordHash = window.__ENV__.PASSWORD;
-        return window.__ENV__.PASSWORD;
+    // 4. 使用环境变量中的密码哈希
+    if (envHash) {
+        cachedPasswordHash = envHash;
+        return envHash;
     }
     
     return null;

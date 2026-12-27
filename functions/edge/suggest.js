@@ -9,14 +9,8 @@ const SUGGEST_CACHE_TTL = 3600; // 1 小时
 async function fetchWithTimeout(targetUrl, options = {}, timeoutMs = SUGGEST_TIMEOUT_MS) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
-    try {
-        const resp = await fetch(targetUrl, { ...options, signal: controller.signal });
-        clearTimeout(timer);
-        return resp;
-    } catch (e) {
-        clearTimeout(timer);
-        throw e;
-    }
+    const resp = await fetch(targetUrl, { ...options, signal: controller.signal });
+    return { resp, clear: () => clearTimeout(timer) };
 }
 
 async function queryTmdb(query, env) {
@@ -34,43 +28,50 @@ async function queryTmdb(query, env) {
         return null;
     }
 
-    const resp = await fetchWithTimeout(
+    const { resp, clear } = await fetchWithTimeout(
         `https://api.themoviedb.org/3/search/multi?${params.toString()}`,
         { headers }
     );
-    if (!resp.ok) return null;
-    const data = await resp.json();
-    const raw = Array.isArray(data.results) ? data.results : [];
-
-    const items = [];
-    for (const r of raw) {
-        if (r.media_type !== 'movie' && r.media_type !== 'tv') continue;
-        const title = r.title || r.name || '';
-        if (!title) continue;
-        const originalTitle = r.original_title || r.original_name || '';
-        const dateStr = r.release_date || r.first_air_date || '';
-        const year = dateStr ? dateStr.slice(0, 4) : '';
-        const aliases = [];
-        if (originalTitle && originalTitle.toLowerCase() !== title.toLowerCase()) {
-            aliases.push(originalTitle);
+    try {
+        if (!resp.ok) {
+            try { await resp.body?.cancel(); } catch {}
+            return null;
         }
-        items.push({
-            title,
-            originalTitle: originalTitle !== title ? originalTitle : '',
-            year,
-            type: r.media_type === 'tv' ? '剧集' : '电影',
-            rating: r.vote_average ? Number(r.vote_average).toFixed(1) : '',
-            poster: r.poster_path ? `https://image.tmdb.org/t/p/w185${r.poster_path}` : '',
-            overview: r.overview ? String(r.overview).slice(0, 80) : '',
-            aliases
-        });
-        if (items.length >= 8) break;
+        const data = await resp.json();
+        const raw = Array.isArray(data.results) ? data.results : [];
+
+        const items = [];
+        for (const r of raw) {
+            if (r.media_type !== 'movie' && r.media_type !== 'tv') continue;
+            const title = r.title || r.name || '';
+            if (!title) continue;
+            const originalTitle = r.original_title || r.original_name || '';
+            const dateStr = r.release_date || r.first_air_date || '';
+            const year = dateStr ? dateStr.slice(0, 4) : '';
+            const aliases = [];
+            if (originalTitle && originalTitle.toLowerCase() !== title.toLowerCase()) {
+                aliases.push(originalTitle);
+            }
+            items.push({
+                title,
+                originalTitle: originalTitle !== title ? originalTitle : '',
+                year,
+                type: r.media_type === 'tv' ? '剧集' : '电影',
+                rating: r.vote_average ? Number(r.vote_average).toFixed(1) : '',
+                poster: r.poster_path ? `https://image.tmdb.org/t/p/w185${r.poster_path}` : '',
+                overview: r.overview ? String(r.overview).slice(0, 80) : '',
+                aliases
+            });
+            if (items.length >= 8) break;
+        }
+        return items;
+    } finally {
+        clear();
     }
-    return items;
 }
 
 async function queryDoubanSuggest(query) {
-    const resp = await fetchWithTimeout(
+    const { resp, clear } = await fetchWithTimeout(
         `https://movie.douban.com/j/subject_suggest?q=${encodeURIComponent(query)}`,
         {
             headers: {
@@ -80,38 +81,45 @@ async function queryDoubanSuggest(query) {
             }
         }
     );
-    if (!resp.ok) return [];
-    const raw = await resp.json();
-    if (!Array.isArray(raw)) return [];
-
-    const items = [];
-    for (const r of raw) {
-        if (!r || !r.title) continue;
-        if (r.type && r.type !== 'movie' && r.type !== 'tv') continue;
-        const title = String(r.title).trim();
-        const originalTitle = r.sub_title ? String(r.sub_title).trim() : '';
-        const aliases = [];
-        if (originalTitle && originalTitle.toLowerCase() !== title.toLowerCase()) {
-            aliases.push(originalTitle);
+    try {
+        if (!resp.ok) {
+            try { await resp.body?.cancel(); } catch {}
+            return [];
         }
-        const img = r.img && /^https?:\/\//i.test(r.img) ? `/proxy/${encodeURIComponent(r.img)}` : '';
-        items.push({
-            title,
-            originalTitle: originalTitle !== title ? originalTitle : '',
-            year: r.year ? String(r.year) : '',
-            type: r.type === 'tv' || r.episode ? '剧集' : '电影',
-            rating: '',
-            poster: img,
-            overview: '',
-            aliases
-        });
-        if (items.length >= 8) break;
+        const raw = await resp.json();
+        if (!Array.isArray(raw)) return [];
+
+        const items = [];
+        for (const r of raw) {
+            if (!r || !r.title) continue;
+            if (r.type && r.type !== 'movie' && r.type !== 'tv') continue;
+            const title = String(r.title).trim();
+            const originalTitle = r.sub_title ? String(r.sub_title).trim() : '';
+            const aliases = [];
+            if (originalTitle && originalTitle.toLowerCase() !== title.toLowerCase()) {
+                aliases.push(originalTitle);
+            }
+            const img = r.img && /^https?:\/\//i.test(r.img) ? `/proxy/${encodeURIComponent(r.img)}` : '';
+            items.push({
+                title,
+                originalTitle: originalTitle !== title ? originalTitle : '',
+                year: r.year ? String(r.year) : '',
+                type: r.type === 'tv' || r.episode ? '剧集' : '电影',
+                rating: '',
+                poster: img,
+                overview: '',
+                aliases
+            });
+            if (items.length >= 8) break;
+        }
+        return items;
+    } finally {
+        clear();
     }
-    return items;
 }
 
 export async function onRequest(context) {
-    const { request, env = {}, waitUntil } = context;
+    const { request, env = {} } = context;
 
     if (request.method === 'OPTIONS') {
         return corsPreflightResponse();
@@ -174,13 +182,13 @@ export async function onRequest(context) {
     }
 
     const response = jsonResponse({ engine, query, items }, 200, {
-        'Cache-Control': `public, max-age=${SUGGEST_CACHE_TTL}`
+        'Cache-Control': items.length > 0 ? `public, max-age=${SUGGEST_CACHE_TTL}` : 'no-store'
     });
 
     if (edgeCache && items.length > 0) {
         try {
             const p = edgeCache.put(edgeCacheKey, response.clone());
-            if (typeof waitUntil === 'function') waitUntil(p);
+            if (typeof context.waitUntil === 'function') context.waitUntil(p);
         } catch {
             // 忽略缓存写入异常
         }

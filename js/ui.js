@@ -407,8 +407,9 @@ function loadViewingHistory() {
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;');
 
-        const safeSource = item.sourceName ?
-            item.sourceName.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') :
+        const mappedSource = (item.sourceCode && typeof API_SITES !== 'undefined' && API_SITES[item.sourceCode]?.name) || item.sourceName || '';
+        const safeSource = mappedSource ?
+            mappedSource.replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;') :
             '未知来源';
 
         const episodeText = item.episodeIndex !== undefined ?
@@ -492,8 +493,23 @@ function deleteHistoryItem(encodedUrl) {
         // 解码URL
         const url = decodeURIComponent(encodedUrl);
 
-        // 获取当前历史记录
+        // 获取当前历史记录并记录删除墓碑，防止多端云同步复活已删项
         const history = getViewingHistory();
+        const removedItems = history.filter(item => item.url === url);
+        if (removedItems.length > 0) {
+            try {
+                const deletedMap = JSON.parse(localStorage.getItem('deletedViewingHistory') || '{}') || {};
+                const now = Date.now();
+                for (const it of removedItems) {
+                    const key = it.showIdentifier || (it.title ? `${String(it.title).trim()}::${String(it.sourceName || it.sourceCode || '').trim()}` : '');
+                    if (key) deletedMap[key] = now;
+                }
+                const trimmed = Object.entries(deletedMap)
+                    .sort((a, b) => (Number(b[1]) || 0) - (Number(a[1]) || 0))
+                    .slice(0, 200);
+                localStorage.setItem('deletedViewingHistory', JSON.stringify(Object.fromEntries(trimmed)));
+            } catch {}
+        }
 
         // 过滤掉要删除的项
         const newHistory = history.filter(item => item.url !== url);
@@ -543,13 +559,23 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
         }
 
         // Always attempt to fetch fresh episode list if we have the necessary info
-        if (historyItem && historyItem.vod_id && historyItem.sourceName) {
-            // Show loading toast to indicate syncing
+        const detailSourceCode = historyItem ? (historyItem.sourceCode || historyItem.sourceName) : '';
+        if (historyItem && historyItem.vod_id && detailSourceCode) {
             showToast('正在同步最新剧集列表...', 'info');
-
-            // console.log(`[playFromHistory in ui.js] Attempting to fetch details for vod_id: ${historyItem.vod_id}, sourceName: ${historyItem.sourceName}`); // Log 4
             try {
-                const apiUrl = `/api/detail?id=${encodeURIComponent(historyItem.vod_id)}&source=${encodeURIComponent(historyItem.sourceName)}`;
+                let apiUrl = '';
+                if (String(detailSourceCode).startsWith('custom_')) {
+                    const idx = parseInt(String(detailSourceCode).replace('custom_', ''), 10);
+                    const allCustom = JSON.parse(localStorage.getItem('customAPIs') || '[]');
+                    const customApi = allCustom[idx];
+                    if (customApi && customApi.url) {
+                        apiUrl = `/api/detail?id=${encodeURIComponent(historyItem.vod_id)}&source=custom&customApi=${encodeURIComponent(customApi.url)}`;
+                        if (customApi.detail) apiUrl += `&customDetail=${encodeURIComponent(customApi.detail)}`;
+                    }
+                } else {
+                    apiUrl = `/api/detail?id=${encodeURIComponent(historyItem.vod_id)}&source=${encodeURIComponent(detailSourceCode)}`;
+                }
+                if (!apiUrl) throw new Error('自定义源已不存在');
 
                 // Add timeout to the fetch request
                 const controller = new AbortController();
@@ -674,18 +700,18 @@ async function playFromHistory(url, title, episodeIndex, playbackPosition = 0) {
                 playUrl.searchParams.set('index', episodeIndex);
             }
             playUrl.searchParams.set('position', Math.floor(playbackPosition || 0).toString());
-            playUrl.searchParams.set('returnUrl', encodeURIComponent(currentPath));
+            playUrl.searchParams.set('returnUrl', currentPath);
             if (sourceNameForUrl) playUrl.searchParams.set('source', sourceNameForUrl);
             if (sourceCodeForUrl) playUrl.searchParams.set('source_code', sourceCodeForUrl);
             if (idForUrl) playUrl.searchParams.set('id', idForUrl);
             playerUrl = playUrl.toString();
         }
 
-        showVideoPlayer(playerUrl);
+        // 直接跳转播放页（与首页 playVideo 一致，避免 iframe 遮挡与层级冲突）
+        window.location.href = playerUrl;
     } catch (e) {
-        // console.error('从历史记录播放失败:', e);
         const simpleUrl = `player.html?url=${encodeURIComponent(url)}&title=${encodeURIComponent(title)}&index=${episodeIndex}`;
-        showVideoPlayer(simpleUrl);
+        window.location.href = simpleUrl;
     }
 }
 

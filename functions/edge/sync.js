@@ -6,6 +6,66 @@ import { validateEdgeAuth, jsonResponse, corsPreflightResponse, sha256Hex } from
 const MAX_BODY_BYTES = 512 * 1024; // 512KB
 const MAX_HISTORY_ITEMS = 50;
 const MAX_SEARCH_ITEMS = 10;
+const MAX_SKIP_SETTINGS = 200;
+const MAX_DELETED_HISTORY = 200;
+
+let tableEnsured = false;
+
+async function runWithTableEnsure(db, fn) {
+    try {
+        const res = await fn();
+        tableEnsured = true;
+        return res;
+    } catch (err) {
+        const msg = String(err?.message || err || '');
+        if (!tableEnsured && /no such table/i.test(msg)) {
+            await db.prepare(CREATE_TABLE_SQL).run();
+            tableEnsured = true;
+            return await fn();
+        }
+        throw err;
+    }
+}
+
+async function readBodyTextWithLimit(request, maxBytes) {
+    const contentLengthHeader = request.headers.get('content-length');
+    if (contentLengthHeader) {
+        const declaredLen = parseInt(contentLengthHeader, 10);
+        if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+            return { tooLarge: true, text: '' };
+        }
+    }
+    if (!request.body || typeof request.body.getReader !== 'function') {
+        const text = await request.text();
+        const byteLen = new TextEncoder().encode(text).byteLength;
+        return byteLen > maxBytes ? { tooLarge: true, text: '' } : { tooLarge: false, text };
+    }
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            total += value.byteLength;
+            if (total > maxBytes) {
+                try { await reader.cancel(); } catch {}
+                return { tooLarge: true, text: '' };
+            }
+            chunks.push(value);
+        }
+    } finally {
+        try { reader.releaseLock(); } catch {}
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+    }
+    return { tooLarge: false, text: new TextDecoder().decode(merged) };
+}
 
 const CREATE_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS sync_profiles (
@@ -46,15 +106,37 @@ function getHistoryMergeKey(item) {
     return `${title}::${source}`;
 }
 
-function mergeViewingHistory(existingArr, incomingArr) {
+function mergeDeletedHistory(existingObj, incomingObj) {
+    const map = new Map();
+    const ingest = (obj) => {
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
+        for (const [k, v] of Object.entries(obj)) {
+            if (!k) continue;
+            const ts = Number(v) || 0;
+            if (ts <= 0) continue;
+            const prev = map.get(k) || 0;
+            if (ts > prev) map.set(k, ts);
+        }
+    };
+    ingest(existingObj);
+    ingest(incomingObj);
+    const entries = Array.from(map.entries())
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, MAX_DELETED_HISTORY);
+    return Object.fromEntries(entries);
+}
+
+function mergeViewingHistory(existingArr, incomingArr, deletedHistory = {}) {
     const map = new Map();
     const ingest = (list) => {
         if (!Array.isArray(list)) return;
         for (const item of list) {
             const key = getHistoryMergeKey(item);
             if (!key) continue;
-            const prev = map.get(key);
             const ts = Number(item.timestamp) || 0;
+            const deletedTs = Number(deletedHistory[key]) || 0;
+            if (deletedTs > 0 && ts <= deletedTs) continue;
+            const prev = map.get(key);
             const prevTs = prev ? (Number(prev.timestamp) || 0) : -1;
             if (!prev || ts >= prevTs) {
                 map.set(key, item);
@@ -119,16 +201,15 @@ function mergeFavorites(existingArr, incomingArr) {
 function mergeSettings(existingObj, incomingObj) {
     const base = (existingObj && typeof existingObj === 'object' && !Array.isArray(existingObj)) ? existingObj : {};
     const inc = (incomingObj && typeof incomingObj === 'object' && !Array.isArray(incomingObj)) ? incomingObj : {};
-    const baseSkip = (base.skipSettings && typeof base.skipSettings === 'object') ? base.skipSettings : {};
-    const incSkip = (inc.skipSettings && typeof inc.skipSettings === 'object') ? inc.skipSettings : {};
+    const baseSkip = (base.skipSettings && typeof base.skipSettings === 'object' && !Array.isArray(base.skipSettings)) ? base.skipSettings : {};
+    const incSkip = (inc.skipSettings && typeof inc.skipSettings === 'object' && !Array.isArray(inc.skipSettings)) ? inc.skipSettings : {};
+    const mergedSkipEntries = Object.entries({ ...baseSkip, ...incSkip }).slice(-MAX_SKIP_SETTINGS);
+    const skipSettings = Object.fromEntries(mergedSkipEntries);
+    const deletedHistory = mergeDeletedHistory(base.deletedHistory, inc.deletedHistory);
     return {
-        ...base,
-        ...inc,
-        skipSettings: {
-            ...baseSkip,
-            ...incSkip
-        },
-        favorites: mergeFavorites(base.favorites, inc.favorites)
+        skipSettings,
+        favorites: mergeFavorites(base.favorites, inc.favorites),
+        deletedHistory
     };
 }
 
@@ -173,12 +254,12 @@ export async function onRequest(context) {
     const keyFingerprint = (await sha256Hex(`display::${clientKey}`)).slice(0, 6).toUpperCase();
 
     try {
-        await db.prepare(CREATE_TABLE_SQL).run();
-
         if (request.method === 'GET') {
-            const row = await db.prepare(
-                'SELECT history_json, search_history_json, settings_json, updated_at FROM sync_profiles WHERE sync_key = ?'
-            ).bind(storageKey).first();
+            const row = await runWithTableEnsure(db, () =>
+                db.prepare(
+                    'SELECT history_json, search_history_json, settings_json, updated_at FROM sync_profiles WHERE sync_key = ?'
+                ).bind(storageKey).first()
+            );
 
             if (!row) {
                 return jsonResponse({
@@ -187,7 +268,7 @@ export async function onRequest(context) {
                     keyFingerprint,
                     history: [],
                     searchHistory: [],
-                    settings: { skipSettings: {} },
+                    settings: { skipSettings: {}, favorites: [], deletedHistory: {} },
                     updatedAt: 0
                 }, 200, { 'Cache-Control': 'no-store' });
             }
@@ -198,15 +279,14 @@ export async function onRequest(context) {
                 keyFingerprint,
                 history: safeJsonParse(row.history_json, []),
                 searchHistory: safeJsonParse(row.search_history_json, []),
-                settings: safeJsonParse(row.settings_json, { skipSettings: {} }),
+                settings: safeJsonParse(row.settings_json, { skipSettings: {}, favorites: [], deletedHistory: {} }),
                 updatedAt: Number(row.updated_at) || 0
             }, 200, { 'Cache-Control': 'no-store' });
         }
 
-        // POST: 合并并写入
-        const rawText = await request.text();
-        const byteLen = new TextEncoder().encode(rawText).byteLength;
-        if (byteLen > MAX_BODY_BYTES) {
+        // POST: 流式限制大小后合并写入
+        const { tooLarge, text: rawText } = await readBodyTextWithLimit(request, MAX_BODY_BYTES);
+        if (tooLarge) {
             return jsonResponse({ error: '同步数据超出 512KB 上限' }, 413);
         }
 
@@ -215,9 +295,11 @@ export async function onRequest(context) {
             return jsonResponse({ error: '无效的 JSON 请求体' }, 400);
         }
 
-        const existing = await db.prepare(
-            'SELECT history_json, search_history_json, settings_json, updated_at FROM sync_profiles WHERE sync_key = ?'
-        ).bind(storageKey).first();
+        const existing = await runWithTableEnsure(db, () =>
+            db.prepare(
+                'SELECT history_json, search_history_json, settings_json, updated_at FROM sync_profiles WHERE sync_key = ?'
+            ).bind(storageKey).first()
+        );
 
         const existingUpdatedAt = existing ? (Number(existing.updated_at) || 0) : 0;
         const existingHistory = existing ? safeJsonParse(existing.history_json, []) : [];
@@ -229,32 +311,34 @@ export async function onRequest(context) {
         const incomingSettings = (body.settings && typeof body.settings === 'object') ? body.settings : {};
         const clearedHistoryAt = Number(body.clearedHistoryAt) || 0;
 
+        const mergedSettings = mergeSettings(existingSettings, incomingSettings);
         let mergedHistory;
         if (clearedHistoryAt > existingUpdatedAt && incomingHistory.length === 0) {
             mergedHistory = [];
         } else {
-            mergedHistory = mergeViewingHistory(existingHistory, incomingHistory);
+            mergedHistory = mergeViewingHistory(existingHistory, incomingHistory, mergedSettings.deletedHistory);
         }
 
         const mergedSearch = mergeSearchHistory(existingSearch, incomingSearch);
-        const mergedSettings = mergeSettings(existingSettings, incomingSettings);
         const now = Date.now();
 
-        await db.prepare(
-            `INSERT INTO sync_profiles (sync_key, history_json, search_history_json, settings_json, updated_at)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(sync_key) DO UPDATE SET
-               history_json = excluded.history_json,
-               search_history_json = excluded.search_history_json,
-               settings_json = excluded.settings_json,
-               updated_at = excluded.updated_at`
-        ).bind(
-            storageKey,
-            JSON.stringify(mergedHistory),
-            JSON.stringify(mergedSearch),
-            JSON.stringify(mergedSettings),
-            now
-        ).run();
+        await runWithTableEnsure(db, () =>
+            db.prepare(
+                `INSERT INTO sync_profiles (sync_key, history_json, search_history_json, settings_json, updated_at)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT(sync_key) DO UPDATE SET
+                   history_json = excluded.history_json,
+                   search_history_json = excluded.search_history_json,
+                   settings_json = excluded.settings_json,
+                   updated_at = excluded.updated_at`
+            ).bind(
+                storageKey,
+                JSON.stringify(mergedHistory),
+                JSON.stringify(mergedSearch),
+                JSON.stringify(mergedSettings),
+                now
+            ).run()
+        );
 
         return jsonResponse({
             enabled: true,

@@ -254,16 +254,19 @@ function renderCustomAPIsList() {
         apiItem.className = 'flex items-center justify-between p-1 mb-1 bg-[#222] rounded';
         const textColorClass = api.isAdult ? 'text-pink-400' : 'text-white';
         const adultTag = api.isAdult ? '<span class="text-xs text-pink-400 mr-1">(18+)</span>' : '';
+        const safeName = escapeHtmlStr(api.name || '');
+        const safeUrl = escapeHtmlStr(api.url || '');
+        const safeDetail = api.detail ? escapeHtmlStr(api.detail) : '';
         // 新增 detail 地址显示
-        const detailLine = api.detail ? `<div class="text-xs text-gray-400 truncate">detail: ${api.detail}</div>` : '';
+        const detailLine = safeDetail ? `<div class="text-xs text-gray-400 truncate">detail: ${safeDetail}</div>` : '';
         if (api.isAdult) {
             apiItem.innerHTML = `
                 <div class="flex items-center flex-1 min-w-0">
                     <div class="flex-1 min-w-0 pl-1">
                         <div class="text-xs font-medium ${textColorClass} truncate">
-                            ${adultTag}${api.name}
+                            ${adultTag}${safeName}
                         </div>
-                        <div class="text-xs text-gray-500 truncate">${api.url}</div>
+                        <div class="text-xs text-gray-500 truncate">${safeUrl}</div>
                         ${detailLine}
                     </div>
                 </div>
@@ -284,9 +287,9 @@ function renderCustomAPIsList() {
                        data-custom-index="${index}">
                 <div class="flex-1 min-w-0">
                     <div class="text-xs font-medium ${textColorClass} truncate">
-                        ${api.name}
+                        ${safeName}
                     </div>
-                    <div class="text-xs text-gray-500 truncate">${api.url}</div>
+                    <div class="text-xs text-gray-500 truncate">${safeUrl}</div>
                     ${detailLine}
                 </div>
             </div>
@@ -669,22 +672,6 @@ function removeCustomApi(index) {
     checkAdultAPIsSelected();
 
     showToast('已移除自定义API: ' + apiName, 'info');
-}
-
-function toggleSettings(e) {
-    const settingsPanel = document.getElementById('settingsPanel');
-    if (!settingsPanel) return;
-
-    if (settingsPanel.classList.contains('show')) {
-        settingsPanel.classList.remove('show');
-    } else {
-        settingsPanel.classList.add('show');
-    }
-
-    if (e) {
-        e.preventDefault();
-        e.stopPropagation();
-    }
 }
 
 // HTML 转义辅助
@@ -1520,27 +1507,26 @@ function clearSearchInput() {
     clearButton.classList.add('hidden');
 }
 
-// 劫持搜索框的value属性以检测外部修改
+// 劫持搜索框的value属性以同步清除按钮显示（不再派发伪 input 事件避免误弹搜索联想）
 function hookInput() {
     const input = document.getElementById('searchInput');
+    if (!input) return;
     const descriptor = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
 
-    // 重写 value 属性的 getter 和 setter
     Object.defineProperty(input, 'value', {
         get: function () {
-            // 确保读取时返回字符串（即使原始值为 undefined/null）
             const originalValue = descriptor.get.call(this);
             return originalValue != null ? String(originalValue) : '';
         },
         set: function (value) {
-            // 显式将值转换为字符串后写入
             const strValue = String(value);
             descriptor.set.call(this, strValue);
-            this.dispatchEvent(new Event('input', { bubbles: true }));
+            if (typeof toggleClearButton === 'function') {
+                toggleClearButton();
+            }
         }
     });
 
-    // 初始化输入框值为空字符串（避免初始值为 undefined）
     input.value = '';
 }
 document.addEventListener('DOMContentLoaded', hookInput);
@@ -1561,10 +1547,15 @@ function buildDetailApiParams(sourceCode) {
 function saveGroupSourcesForPlayer(group, currentTitle) {
     try {
         const sources = (group && Array.isArray(group.sources)) ? group.sources : [];
-        localStorage.setItem('currentGroupSources', JSON.stringify({
+        const payload = {
             title: currentTitle || group?.title || '',
             sources
-        }));
+        };
+        if (group && group._probedMap && group._probedAt) {
+            payload.probedResults = Array.from(group._probedMap.values()).filter(r => r && r.ok);
+            payload.probedAt = group._probedAt;
+        }
+        localStorage.setItem('currentGroupSources', JSON.stringify(payload));
     } catch (e) {}
 }
 
@@ -1603,6 +1594,55 @@ function renderResolutionBadgeHtml(resolution) {
     return `<span class="res-badge ${cls}">${escapeHtmlStr(res)}</span>`;
 }
 
+function formatBitrateText(probeResult) {
+    if (!probeResult) return '';
+    const kbps = Number(probeResult.bitrateKbps) || 0;
+    if (probeResult.isDirectVideo && kbps <= 0) return '原画';
+    if (kbps >= 1000) return `${(kbps / 1000).toFixed(1)}M`;
+    if (kbps > 0) return `${Math.round(kbps)}K`;
+    return '';
+}
+
+function renderBitrateBadgeHtml(probeResult) {
+    const text = formatBitrateText(probeResult);
+    if (!text) return '';
+    const kbps = Number(probeResult?.bitrateKbps) || 0;
+    let cls = 'res-bitrate-low';
+    if (probeResult?.isDirectVideo || kbps >= 8000) cls = 'res-bitrate-ultra';
+    else if (kbps >= 3500) cls = 'res-bitrate-high';
+    else if (kbps >= 1800) cls = 'res-bitrate-mid';
+    return `<span class="res-badge ${cls} ml-1">${escapeHtmlStr(text)}</span>`;
+}
+
+function getProbeQualityScore(r) {
+    if (!r) return 0;
+    const explicit = Number(r.qualityScore) || 0;
+    if (explicit > 0) return explicit;
+    const kbps = Number(r.bitrateKbps) || 0;
+    if (kbps > 0) return kbps;
+    if (r.isDirectVideo) {
+        const size = Number(r.fileSizeBytes) || 0;
+        if (size >= 1500 * 1024 * 1024) return 15000;
+        if (size >= 300 * 1024 * 1024) return 8000;
+        return 5000;
+    }
+    const baseMap = { 4: 12000, 3: 3000, 2: 1500, 1: 700, 0: 0 };
+    return baseMap[Number(r.resolutionRank) || 0] || 0;
+}
+
+function compareProbeByQuality(a, b) {
+    const bucketA = Math.round(getProbeQualityScore(a) / 300);
+    const bucketB = Math.round(getProbeQualityScore(b) / 300);
+    if (bucketB !== bucketA) return bucketB - bucketA;
+    if ((b?.resolutionRank || 0) !== (a?.resolutionRank || 0)) {
+        return (b?.resolutionRank || 0) - (a?.resolutionRank || 0);
+    }
+    if (Boolean(a?.corsOk) !== Boolean(b?.corsOk)) return a?.corsOk ? -1 : 1;
+    const msA = (a && a.ms >= 0) ? a.ms : 999999;
+    const msB = (b && b.ms >= 0) ? b.ms : 999999;
+    return msA - msB;
+}
+
 function updateModalSourceTabBadge(idx, probeResult) {
     const el = document.getElementById(`modal_src_res_${idx}`);
     if (!el || !probeResult) return;
@@ -1611,103 +1651,63 @@ function updateModalSourceTabBadge(idx, probeResult) {
         return;
     }
     const resBadge = renderResolutionBadgeHtml(probeResult.resolution);
+    const bitrateBadge = renderBitrateBadgeHtml(probeResult);
     const msText = probeResult.ms >= 0 ? `<span class="text-[10px] opacity-80 ml-1">${probeResult.ms}ms</span>` : '';
-    el.innerHTML = `${resBadge}${msText}`;
+    el.innerHTML = `${resBadge}${bitrateBadge}${msText}`;
 }
 
+const DETAIL_PROBE_TTL_MS = 5 * 60 * 1000;
+
 async function probeActiveDetailGroupQualities(group) {
-    if (!group || !Array.isArray(group.sources) || group.sources.length === 0 || group._probeStarted) return;
-    group._probeStarted = true;
-    const candidates = group.sources.slice(0, 6);
-
-    try {
-        const detailResults = await Promise.all(candidates.map(async (src, idx) => {
-            try {
-                const apiParams = buildDetailApiParams(src.source_code);
-                if (!apiParams) return null;
-                const resp = await fetch(`/api/detail?id=${encodeURIComponent(src.vod_id)}${apiParams}`);
-                if (!resp.ok) return null;
-                const data = await resp.json();
-                if (!data || !Array.isArray(data.episodes) || data.episodes.length === 0) return null;
-                return { idx, src, firstUrl: data.episodes[0] };
-            } catch {
-                return null;
-            }
-        }));
-
-        const valid = detailResults.filter(Boolean);
-        if (valid.length === 0) return;
-
-        const probeUrl = window.ProxyAuth?.addAuthToProxyUrl
-            ? await window.ProxyAuth.addAuthToProxyUrl('/edge/probe')
-            : '/edge/probe';
-        const probeResp = await fetch(probeUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                candidates: valid.map(v => ({
-                    source_code: v.src.source_code,
-                    source_name: v.src.source_name,
-                    vod_id: v.src.vod_id,
-                    url: v.firstUrl
-                }))
-            })
-        });
-        if (!probeResp.ok) return;
-        const probeData = await probeResp.json();
-        const probedMap = new Map();
-        for (const r of (probeData.results || [])) {
-            probedMap.set(`${r.source_code}::${r.vod_id}`, r);
-        }
-        group._probedMap = probedMap;
-
+    if (!group || !Array.isArray(group.sources) || group.sources.length === 0) return;
+    if (group._probedAt && (Date.now() - group._probedAt < DETAIL_PROBE_TTL_MS) && group._probedMap) {
         if (activeDetailGroup === group) {
             group.sources.forEach((s, idx) => {
-                const matched = probedMap.get(`${s.source_code}::${s.vod_id}`);
+                const matched = group._probedMap.get(`${s.source_code}::${s.vod_id}`);
                 if (matched) updateModalSourceTabBadge(idx, matched);
             });
         }
-    } catch {
-        // 后台清晰度探测失败不影响正常选集
+        return;
     }
-}
+    if (group._probePromise) return group._probePromise;
+    group._probeStarted = true;
+    const candidates = group.sources.slice(0, 6);
 
-async function smartPlayGroup() {
-    if (!activeDetailGroup || !Array.isArray(activeDetailGroup.sources) || activeDetailGroup.sources.length === 0) return;
-    const candidates = activeDetailGroup.sources.slice(0, 6);
-    showLoading('正在探测各源真实清晰度与速度...');
-
-    try {
-        const detailResults = await Promise.all(candidates.map(async (src) => {
-            try {
-                const apiParams = buildDetailApiParams(src.source_code);
-                if (!apiParams) return null;
-                const resp = await fetch(`/api/detail?id=${encodeURIComponent(src.vod_id)}${apiParams}`);
-                if (!resp.ok) return null;
-                const data = await resp.json();
-                if (!data || !Array.isArray(data.episodes) || data.episodes.length === 0) return null;
-                return {
-                    src,
-                    episodes: data.episodes,
-                    episodeLabels: Array.isArray(data.episodeLabels) ? data.episodeLabels : [],
-                    isVariety: Boolean(data.videoInfo?.isVariety),
-                    firstUrl: data.episodes[0],
-                    title: data.videoInfo?.title || src.vod_name || activeDetailGroup.title
-                };
-            } catch {
-                return null;
-            }
-        }));
-
-        const valid = detailResults.filter(Boolean);
-        if (valid.length === 0) {
-            showToast('所有候选源暂未返回播放地址', 'error');
-            return;
-        }
-
-        let chosen = valid[0];
-        // 调用 /edge/probe 真实测速与清晰度排序（4K > 1080P > 720P > SD > 最快）
+    group._probePromise = (async () => {
         try {
+            const detailMap = group._detailMap instanceof Map ? group._detailMap : new Map();
+            const detailResults = await Promise.all(candidates.map(async (src, idx) => {
+                try {
+                    const key = `${src.source_code}::${src.vod_id}`;
+                    const cached = detailMap.get(key);
+                    if (cached && Array.isArray(cached.episodes) && cached.episodes.length > 0) {
+                        return { idx, src, firstUrl: cached.episodes[0], detail: cached };
+                    }
+                    const apiParams = buildDetailApiParams(src.source_code);
+                    if (!apiParams) return null;
+                    const resp = await fetch(`/api/detail?id=${encodeURIComponent(src.vod_id)}${apiParams}`);
+                    if (!resp.ok) return null;
+                    const data = await resp.json();
+                    if (!data || !Array.isArray(data.episodes) || data.episodes.length === 0) return null;
+                    const entry = {
+                        src,
+                        episodes: data.episodes,
+                        episodeLabels: Array.isArray(data.episodeLabels) ? data.episodeLabels : [],
+                        isVariety: Boolean(data.videoInfo?.isVariety),
+                        firstUrl: data.episodes[0],
+                        title: data.videoInfo?.title || src.vod_name || group.title
+                    };
+                    detailMap.set(key, entry);
+                    return { idx, src, firstUrl: entry.firstUrl, detail: entry };
+                } catch {
+                    return null;
+                }
+            }));
+            group._detailMap = detailMap;
+
+            const valid = detailResults.filter(Boolean);
+            if (valid.length === 0) return;
+
             const probeUrl = window.ProxyAuth?.addAuthToProxyUrl
                 ? await window.ProxyAuth.addAuthToProxyUrl('/edge/probe')
                 : '/edge/probe';
@@ -1723,20 +1723,104 @@ async function smartPlayGroup() {
                     }))
                 })
             });
-            if (probeResp.ok) {
-                const probeData = await probeResp.json();
-                const best = (probeData.results || []).find(r => r.ok);
-                if (best) {
-                    const matched = valid.find(v => v.src.source_code === best.source_code && String(v.src.vod_id) === String(best.vod_id));
-                    if (matched) {
-                        chosen = matched;
-                        const label = [best.resolution, `${best.ms}ms`].filter(Boolean).join(' · ');
-                        showToast(`已选中最高清源：${chosen.src.source_name}${label ? ` (${label})` : ''}`, 'success');
-                    }
-                }
+            if (!probeResp.ok) return;
+            const probeData = await probeResp.json();
+            const probedMap = new Map();
+            for (const r of (probeData.results || [])) {
+                probedMap.set(`${r.source_code}::${r.vod_id}`, r);
+            }
+            group._probedMap = probedMap;
+            group._probedAt = Date.now();
+
+            if (activeDetailGroup === group) {
+                group.sources.forEach((s, idx) => {
+                    const matched = probedMap.get(`${s.source_code}::${s.vod_id}`);
+                    if (matched) updateModalSourceTabBadge(idx, matched);
+                });
             }
         } catch {
-            // 探测不可用时直接播放第一个可用源
+            // 后台清晰度探测失败不影响正常选集
+        } finally {
+            group._probePromise = null;
+        }
+    })();
+
+    return group._probePromise;
+}
+
+async function smartPlayGroup() {
+    if (!activeDetailGroup || !Array.isArray(activeDetailGroup.sources) || activeDetailGroup.sources.length === 0) return;
+    const group = activeDetailGroup;
+    const candidates = group.sources.slice(0, 6);
+    const pref = localStorage.getItem('preferredQuality') || 'highest';
+    showLoading(pref === 'auto' ? '正在筛选最快可用播放源...' : '正在探测各源真实清晰度与速度...');
+
+    try {
+        // 优先等待或复用弹窗内已触发的探测结果，避免重复请求
+        if (group._probePromise) {
+            await group._probePromise;
+        } else if (!(group._probedAt && (Date.now() - group._probedAt < DETAIL_PROBE_TTL_MS) && group._probedMap)) {
+            await probeActiveDetailGroupQualities(group);
+        }
+
+        const detailMap = group._detailMap instanceof Map ? group._detailMap : new Map();
+        const valid = [];
+        for (const src of candidates) {
+            const key = `${src.source_code}::${src.vod_id}`;
+            if (detailMap.has(key)) valid.push(detailMap.get(key));
+        }
+
+        // 若仍无详情缓存，兜底拉取一次
+        if (valid.length === 0) {
+            const fetched = await Promise.all(candidates.map(async (src) => {
+                try {
+                    const apiParams = buildDetailApiParams(src.source_code);
+                    if (!apiParams) return null;
+                    const resp = await fetch(`/api/detail?id=${encodeURIComponent(src.vod_id)}${apiParams}`);
+                    if (!resp.ok) return null;
+                    const data = await resp.json();
+                    if (!data || !Array.isArray(data.episodes) || data.episodes.length === 0) return null;
+                    return {
+                        src,
+                        episodes: data.episodes,
+                        episodeLabels: Array.isArray(data.episodeLabels) ? data.episodeLabels : [],
+                        isVariety: Boolean(data.videoInfo?.isVariety),
+                        firstUrl: data.episodes[0],
+                        title: data.videoInfo?.title || src.vod_name || group.title
+                    };
+                } catch {
+                    return null;
+                }
+            }));
+            for (const f of fetched) if (f) valid.push(f);
+        }
+
+        if (valid.length === 0) {
+            showToast('所有候选源暂未返回播放地址', 'error');
+            return;
+        }
+
+        let chosen = valid[0];
+        if (group._probedMap instanceof Map) {
+            const okResults = Array.from(group._probedMap.values()).filter(r => r && r.ok);
+            okResults.sort((a, b) => {
+                if (pref === 'auto') {
+                    const msDiff = (a.ms >= 0 ? a.ms : 999999) - (b.ms >= 0 ? b.ms : 999999);
+                    if (msDiff !== 0) return msDiff;
+                    return compareProbeByQuality(a, b);
+                }
+                return compareProbeByQuality(a, b);
+            });
+            const best = okResults[0];
+            if (best) {
+                const matched = valid.find(v => v.src.source_code === best.source_code && String(v.src.vod_id) === String(best.vod_id));
+                if (matched) {
+                    chosen = matched;
+                    const label = [best.resolution, formatBitrateText(best), `${best.ms}ms`].filter(Boolean).join(' · ');
+                    const desc = pref === 'auto' ? '最快源' : '最高码率源';
+                    showToast(`已选中${desc}：${chosen.src.source_name}${label ? ` (${label})` : ''}`, 'success');
+                }
+            }
         }
 
         currentEpisodes = chosen.episodes;
@@ -1744,7 +1828,7 @@ async function smartPlayGroup() {
         currentVideoIsVariety = Boolean(chosen.isVariety);
         currentEpisodeIndex = 0;
         currentVideoTitle = chosen.title;
-        saveGroupSourcesForPlayer(activeDetailGroup, chosen.title);
+        saveGroupSourcesForPlayer(group, chosen.title);
         playVideo(chosen.episodes[0], chosen.title, chosen.src.source_code, 0, chosen.src.vod_id);
     } finally {
         hideLoading();
@@ -2515,11 +2599,14 @@ window.SourceImporter = {
 };
 
 function clearAllCustomApis() {
-    if (!Array.isArray(customAPIs) || customAPIs.length === 0) {
-        showToast('当前没有自定义API', 'info');
+    const regularCount = Array.isArray(customAPIs) ? customAPIs.filter(api => !api?.isAdult).length : 0;
+    if (regularCount === 0) {
+        showToast('当前没有常规自定义API', 'info');
         return;
     }
-    customAPIs = [];
+    // 保留 18+ 独立专区源，避免误删 adult.html 配置
+    const keptAdultApis = customAPIs.filter(api => api && api.isAdult);
+    customAPIs = keptAdultApis;
     localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
     selectedAPIs = selectedAPIs.filter(id => !id.startsWith('custom_'));
     if (selectedAPIs.length === 0) {
@@ -2529,7 +2616,12 @@ function clearAllCustomApis() {
     initAPICheckboxes();
     renderCustomAPIsList();
     updateSelectedApiCount();
-    showToast('已清空所有自定义API', 'success');
+    showToast(
+        keptAdultApis.length > 0
+            ? `已清空 ${regularCount} 个常规自定义API（已保留 ${keptAdultApis.length} 个独立专区源）`
+            : '已清空所有常规自定义API',
+        'success'
+    );
 }
 window.clearAllCustomApis = clearAllCustomApis;
 
@@ -2605,7 +2697,10 @@ function showImportSourcesModal() {
                 <label class="flex items-center gap-2 p-2 rounded-lg bg-white/5 hover:bg-white/10 cursor-pointer text-xs">
                     <input type="checkbox" class="import-source-cb form-checkbox flex-shrink-0" data-idx="${idx}" checked>
                     <div class="min-w-0 flex-1">
-                        <div class="text-white font-medium truncate">${escapeHtmlStr(s.name)}</div>
+                        <div class="flex items-center gap-1.5 min-w-0">
+                            <span class="text-white font-medium truncate">${escapeHtmlStr(s.name)}</span>
+                            ${s.isAdult ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-pink-500/20 text-pink-300 border border-pink-400/30 flex-shrink-0">18+ 专区</span>' : ''}
+                        </div>
                         <div class="text-gray-400 text-[10px] truncate">${escapeHtmlStr(s.url)}</div>
                     </div>
                 </label>
@@ -2658,10 +2753,14 @@ function showImportSourcesModal() {
             showToast('请至少勾选一个源', 'warning');
             return;
         }
-        const remaining = Math.max(0, MAX_CUSTOM_APIS - customAPIs.length);
-        const toAdd = checked.slice(0, remaining);
+        const regularCurrentCount = customAPIs.filter(a => !a?.isAdult).length;
+        const checkedRegular = checked.filter(s => !s.isAdult);
+        const checkedAdult = checked.filter(s => s.isAdult);
+        const remainingRegular = Math.max(0, MAX_CUSTOM_APIS - regularCurrentCount);
+        const toAddRegular = checkedRegular.slice(0, remainingRegular);
+        const toAdd = [...toAddRegular, ...checkedAdult];
         if (toAdd.length === 0) {
-            showToast(`自定义源已达上限 (${MAX_CUSTOM_APIS} 个)，请先清空或删除部分源`, 'warning');
+            showToast(`常规自定义源已达上限 (${MAX_CUSTOM_APIS} 个)，请先清空或删除部分源`, 'warning');
             return;
         }
         toAdd.forEach(s => {
@@ -2671,7 +2770,8 @@ function showImportSourcesModal() {
         renderCustomAPIsList();
         updateSelectedApiCount();
         close();
-        showToast(`已导入 ${toAdd.length} 个影视源，建议点击“一键测速筛选”选出最快源`, 'success');
+        const extraHint = checkedAdult.length > 0 ? `（含 ${checkedAdult.length} 个 18+ 源已隔离至独立专区）` : '，建议点击“一键测速筛选”选出最快源';
+        showToast(`已导入 ${toAdd.length} 个影视源${extraHint}`, 'success');
     };
 }
 window.showImportSourcesModal = showImportSourcesModal;

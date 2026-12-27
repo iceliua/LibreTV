@@ -207,8 +207,7 @@
         if (targets.length === 0) return { checked: 0, updated: 0 };
 
         localStorage.setItem(CHECK_META_KEY, String(now));
-        let updatedCount = 0;
-        const list = getRawList();
+        const updates = [];
 
         await Promise.all(targets.map(async (it) => {
             try {
@@ -216,22 +215,29 @@
                 if (!resp.ok) return;
                 const data = await resp.json();
                 if (!data || !Array.isArray(data.episodes)) return;
-                const liveCount = data.episodes.length;
-                const stored = list.find(x => x && x.id === it.id && !x.deleted);
-                if (!stored) return;
-                const prevKnown = Number(stored.lastKnownEpisodes) || 0;
-                if (liveCount > prevKnown) {
-                    stored.latestEpisodes = liveCount;
-                    stored.hasNewUpdate = true;
-                    stored.newCount = liveCount - prevKnown;
-                    stored.updatedAt = Date.now();
-                    updatedCount++;
-                }
+                updates.push({ id: it.id, liveCount: data.episodes.length });
             } catch {}
         }));
 
+        // 网络请求完成后重新读取最新列表再合并写入，避免覆盖期间的用户增删操作
+        let updatedCount = 0;
+        const freshList = getRawList();
+        const checkedAt = Date.now();
+        for (const u of updates) {
+            const stored = freshList.find(x => x && x.id === u.id && !x.deleted);
+            if (!stored) continue;
+            const prevKnown = Number(stored.lastKnownEpisodes) || 0;
+            if (u.liveCount > prevKnown) {
+                stored.latestEpisodes = u.liveCount;
+                stored.hasNewUpdate = true;
+                stored.newCount = u.liveCount - prevKnown;
+                stored.updatedAt = checkedAt;
+                updatedCount++;
+            }
+        }
+
         if (updatedCount > 0) {
-            saveRawList(list);
+            saveRawList(freshList);
             renderHomeSection();
             scheduleSync();
             if (typeof showToast === 'function') {
@@ -259,6 +265,8 @@
     if (typeof document !== 'undefined') {
         document.addEventListener('DOMContentLoaded', () => {
             renderHomeSection();
+            // 仅在首页存在追剧区时才自动检查更新，避免播放页首屏抢占带宽
+            if (!document.getElementById('favoritesArea')) return;
             setTimeout(() => {
                 if (window.isPasswordProtected && window.isPasswordVerified) {
                     if (window.isPasswordProtected() && !window.isPasswordVerified()) return;

@@ -148,6 +148,8 @@
 
     if (typeof document === 'undefined') return;
 
+    let initialized = false;
+    let searchDebounceTimer = null;
     let allChannels = [];
     let filteredChannels = [];
     let activeGroup = '全部';
@@ -298,7 +300,7 @@
             const isActive = ch.url === currentChannelUrl;
             const isFav = favorites.has(ch.url);
             return `
-                <div data-ch-idx="${idx}"
+                <div data-ch-idx="${idx}" data-ch-url="${escapeHtml(ch.url)}"
                      class="flex items-center gap-2.5 p-2 rounded-xl cursor-pointer transition-all border ${isActive ? 'bg-cyan-500/20 border-cyan-400/50 text-white' : 'bg-white/5 border-transparent hover:bg-white/10 text-gray-200'}">
                     <div class="w-9 h-9 rounded-lg bg-black/40 flex items-center justify-center flex-shrink-0 overflow-hidden text-xs text-cyan-300 font-bold">
                         ${ch.logo ? `<img src="${escapeHtml(ch.logo)}" alt="" class="w-full h-full object-contain" loading="lazy" onerror="this.remove();">` : 'TV'}
@@ -314,21 +316,20 @@
                 </div>
             `;
         }).join('');
+    }
 
-        container.querySelectorAll('[data-ch-idx]').forEach(el => {
-            el.onclick = (e) => {
-                if (e.target.closest('[data-fav-url]')) return;
-                const ch = filteredChannels[parseInt(el.dataset.chIdx, 10)];
-                if (ch) playChannel(ch);
-            };
-        });
-
-        container.querySelectorAll('[data-fav-url]').forEach(btn => {
-            btn.onclick = (e) => {
-                e.stopPropagation();
-                toggleFavoriteChannel(btn.dataset.favUrl);
-            };
-        });
+    function updateActiveChannelHighlight(prevUrl, nextUrl) {
+        const container = document.getElementById('liveChannelList');
+        if (!container) return;
+        const rows = container.querySelectorAll('[data-ch-url]');
+        for (const el of rows) {
+            const rowUrl = el.dataset.chUrl;
+            if (rowUrl === prevUrl && prevUrl !== nextUrl) {
+                el.className = 'flex items-center gap-2.5 p-2 rounded-xl cursor-pointer transition-all border bg-white/5 border-transparent hover:bg-white/10 text-gray-200';
+            } else if (rowUrl === nextUrl) {
+                el.className = 'flex items-center gap-2.5 p-2 rounded-xl cursor-pointer transition-all border bg-cyan-500/20 border-cyan-400/50 text-white';
+            }
+        }
     }
 
     function toggleFavoriteChannel(url) {
@@ -377,11 +378,12 @@
         if (!ch || !ch.url) return;
         const myToken = ++playToken;
         clearLoadTimeout();
+        const prevUrl = currentChannelUrl;
         currentChannelUrl = ch.url;
         currentPlayProxied = Boolean(forceProxy);
         localStorage.setItem(LAST_URL_KEY, ch.url);
         updateCurrentChannelBar();
-        renderChannelList();
+        updateActiveChannelHighlight(prevUrl, ch.url);
 
         const errorEl = document.getElementById('liveError');
         const loadingEl = document.getElementById('liveLoading');
@@ -503,21 +505,51 @@
                                 fragLoadingMaxRetry: 3
                             });
                             currentHls = hls;
+                            let midNetRetries = 0;
+                            let midMediaRetries = 0;
+                            let reconnectScheduled = false;
                             hls.loadSource(url);
                             hls.attachMedia(video);
                             hls.on(Hls.Events.MANIFEST_PARSED, () => {
                                 if (myToken !== playToken) return;
                                 attemptAutoplay(video);
                             });
-                            hls.on(Hls.Events.ERROR, (ev, data) => {
+                            hls.on(Hls.Events.FRAG_LOADED, () => {
                                 if (myToken !== playToken) return;
-                                if (data && data.fatal && !started) {
+                                midNetRetries = 0;
+                                midMediaRetries = 0;
+                            });
+                            hls.on(Hls.Events.ERROR, (ev, data) => {
+                                if (myToken !== playToken || !data || !data.fatal) return;
+                                if (!started) {
                                     if (!proxied && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
                                         tryFallbackProxy();
                                     } else {
                                         showError();
                                     }
+                                    return;
                                 }
+                                // 直播中途断流自动恢复与重连
+                                if (data.type === Hls.ErrorTypes.NETWORK_ERROR && midNetRetries < 2) {
+                                    midNetRetries++;
+                                    hls.startLoad();
+                                    return;
+                                }
+                                if (data.type === Hls.ErrorTypes.MEDIA_ERROR && midMediaRetries < 2) {
+                                    midMediaRetries++;
+                                    hls.recoverMediaError();
+                                    return;
+                                }
+                                if (!reconnectScheduled) {
+                                    reconnectScheduled = true;
+                                    setTimeout(() => {
+                                        if (myToken === playToken) {
+                                            playChannel(ch, proxied);
+                                        }
+                                    }, 1200);
+                                    return;
+                                }
+                                showError();
                             });
                         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
                             video.src = url;
@@ -767,16 +799,38 @@
     }
 
     function initLivePage() {
+        if (initialized) return;
+        initialized = true;
         loadState();
         renderGroupTabs();
         renderChannelList();
         updateCurrentChannelBar();
 
+        const channelListEl = document.getElementById('liveChannelList');
+        if (channelListEl) {
+            channelListEl.addEventListener('click', (e) => {
+                const favBtn = e.target.closest('[data-fav-url]');
+                if (favBtn) {
+                    e.stopPropagation();
+                    toggleFavoriteChannel(favBtn.dataset.favUrl);
+                    return;
+                }
+                const row = e.target.closest('[data-ch-idx]');
+                if (row) {
+                    const ch = filteredChannels[parseInt(row.dataset.chIdx, 10)];
+                    if (ch) playChannel(ch);
+                }
+            });
+        }
+
         const searchInput = document.getElementById('liveSearchInput');
         if (searchInput) {
             searchInput.addEventListener('input', () => {
-                searchTerm = searchInput.value;
-                renderChannelList();
+                if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+                searchDebounceTimer = setTimeout(() => {
+                    searchTerm = searchInput.value;
+                    renderChannelList();
+                }, 150);
             });
         }
 

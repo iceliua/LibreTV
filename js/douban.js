@@ -63,6 +63,8 @@ let doubanLoadedItems = [];
 let doubanLoadedIds = new Set();
 let doubanHasMore = true;
 let doubanIsLoading = false;
+let doubanAbortController = null;
+let doubanLoadSeq = 0;
 
 const CHANNEL_TAG_MAP = {
     movie: '电影',
@@ -274,6 +276,15 @@ function setupFilterControls() {
 
 // 初始化豆瓣功能
 function initDouban() {
+    // 先完成标签、频道与筛选面板初始化，避免重复请求
+    loadUserTags();
+    renderFilterPanel();
+    setupFilterControls();
+    renderDoubanMovieTvSwitch();
+    updateChannelTabsUI();
+    renderDoubanTags();
+    setupDoubanRefreshBtn();
+
     // 设置豆瓣开关的初始状态
     const doubanToggle = document.getElementById('doubanToggle');
     if (doubanToggle) {
@@ -306,30 +317,12 @@ function initDouban() {
             updateDoubanVisibility();
         });
         
-        // 初始更新显示状态
+        // 初始更新显示状态（仅在需要时触发一次加载）
         updateDoubanVisibility();
 
         // 滚动到页面顶部
         window.scrollTo(0, 0);
-    }
-
-    // 加载用户标签
-    loadUserTags();
-
-    // 渲染多维筛选面板与频道切换
-    renderFilterPanel();
-    setupFilterControls();
-    renderDoubanMovieTvSwitch();
-    updateChannelTabsUI();
-    
-    // 渲染豆瓣标签
-    renderDoubanTags();
-    
-    // 换一批按钮事件监听
-    setupDoubanRefreshBtn();
-    
-    // 初始加载热门内容
-    if (localStorage.getItem('doubanEnabled') === 'true') {
+    } else if (localStorage.getItem('doubanEnabled') === 'true') {
         renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart, false);
     }
 }
@@ -389,7 +382,7 @@ function renderHeroBanner(subjects) {
 
     if (heroTimer) clearInterval(heroTimer);
     heroTimer = setInterval(() => {
-        if (heroSlides.length > 1 && !heroArea.classList.contains('hidden')) {
+        if (!document.hidden && heroSlides.length > 1 && !heroArea.classList.contains('hidden')) {
             heroCurrentIndex = (heroCurrentIndex + 1) % heroSlides.length;
             updateHeroSlide();
         }
@@ -399,7 +392,7 @@ function renderHeroBanner(subjects) {
     heroArea.onmouseleave = () => {
         if (heroTimer) clearInterval(heroTimer);
         heroTimer = setInterval(() => {
-            if (heroSlides.length > 1 && !heroArea.classList.contains('hidden')) {
+            if (!document.hidden && heroSlides.length > 1 && !heroArea.classList.contains('hidden')) {
                 heroCurrentIndex = (heroCurrentIndex + 1) % heroSlides.length;
                 updateHeroSlide();
             }
@@ -438,7 +431,7 @@ function updateHeroSlide() {
                     </div>
                 </div>
                 <img src="${cover}" alt="${title}" class="hidden sm:block h-44 sm:h-52 aspect-[2/3] object-cover rounded-xl shadow-2xl border border-white/15 flex-shrink-0"
-                     loading="lazy" onerror="this.onerror=null; this.src='image/nomedia.png';">
+                     onerror="this.onerror=null; this.src='image/nomedia.png';">
             </div>
             <div class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1.5">
                 ${heroSlides.map((_, idx) => `
@@ -467,7 +460,17 @@ function updateQuickCategoryActiveState(type, tag) {
     const activeClasses = ['bg-cyan-500', 'text-black', 'border-cyan-400', 'font-semibold'];
     const inactiveClasses = ['bg-white/10', 'hover:bg-cyan-500', 'hover:text-black', 'text-gray-200', 'border-white/10'];
     quickCats.querySelectorAll('[data-quick-type][data-quick-tag]').forEach(btn => {
-        const isMatch = btn.dataset.quickType === type && btn.dataset.quickTag === tag;
+        const qt = btn.dataset.quickType;
+        const qTag = btn.dataset.quickTag;
+        let isMatch = false;
+        if (doubanChannel === 'variety' && qTag === '综艺') isMatch = true;
+        else if (doubanChannel === 'anime' && qTag === '日本动画') isMatch = true;
+        else if (doubanChannel === 'doc' && qTag === '纪录片') isMatch = true;
+        else if (doubanChannel === qt && !['综艺', '日本动画', '纪录片'].includes(qTag)) {
+            isMatch = (qTag === (doubanFilterGenre || tag));
+        } else if (qt === type && qTag === tag && (doubanChannel === 'movie' || doubanChannel === 'tv')) {
+            isMatch = true;
+        }
         if (isMatch) {
             btn.classList.remove(...inactiveClasses);
             btn.classList.add(...activeClasses);
@@ -724,7 +727,12 @@ function renderDoubanTags(tags) {
         btn.textContent = tag;
         
         btn.onclick = function() {
-            if (doubanCurrentTag !== tag || isMultiFilterActive()) {
+            const needChannelReset = doubanChannel === 'variety' || doubanChannel === 'anime' || doubanChannel === 'doc';
+            if (doubanCurrentTag !== tag || isMultiFilterActive() || needChannelReset) {
+                if (needChannelReset) {
+                    doubanChannel = doubanMovieTvCurrentSwitch;
+                    updateChannelTabsUI();
+                }
                 doubanCurrentTag = tag;
                 doubanFilterGenre = DOUBAN_MOVIE_GENRE_TAGS.has(tag) ? tag : '';
                 doubanFilterCountry = '';
@@ -781,7 +789,7 @@ function fetchDoubanTags() {
         });
 }
 
-async function fetchDoubanNewSearchSubjects(optsOrType, tag, pageLimit, pageStart) {
+async function fetchDoubanNewSearchSubjects(optsOrType, tag, pageLimit, pageStart, externalSignal) {
     let url;
     if (optsOrType && typeof optsOrType === 'object') {
         url = buildDoubanMultiFilterUrl(optsOrType);
@@ -795,7 +803,7 @@ async function fetchDoubanNewSearchSubjects(optsOrType, tag, pageLimit, pageStar
             pageStart: pageStart || 0
         });
     }
-    const raw = await fetchDoubanData(url);
+    const raw = await fetchDoubanData(url, externalSignal);
     const list = Array.isArray(raw?.data) ? raw.data : [];
     return {
         rawCount: list.length,
@@ -809,12 +817,19 @@ async function fetchDoubanNewSearchSubjects(optsOrType, tag, pageLimit, pageStar
     };
 }
 
-// 渲染热门推荐与多维筛选内容（支持 replace 与 append 加载更多）
+// 渲染热门推荐与多维筛选内容（支持 replace 与 append，并用 AbortController 消除快速切换竞态）
 async function renderRecommend(tag, pageLimit, pageStart, append = false) {
     const container = document.getElementById("douban-results");
     if (!container) return;
 
-    if (doubanIsLoading) return;
+    if (append && doubanIsLoading) return;
+    if (!append && doubanAbortController) {
+        try { doubanAbortController.abort(); } catch {}
+    }
+
+    const mySeq = ++doubanLoadSeq;
+    const myAbort = new AbortController();
+    doubanAbortController = myAbort;
     doubanIsLoading = true;
 
     if (!append) {
@@ -823,12 +838,14 @@ async function renderRecommend(tag, pageLimit, pageStart, append = false) {
         doubanHasMore = true;
     }
 
-    updateQuickCategoryActiveState(doubanChannel === 'variety' ? 'tv' : (doubanChannel === 'doc' ? 'tv' : doubanMovieTvCurrentSwitch), tag);
+    updateQuickCategoryActiveState(doubanChannel === 'variety' ? 'tv' : (doubanChannel === 'doc' ? 'movie' : doubanMovieTvCurrentSwitch), tag);
     updateLoadMoreUI();
 
     if (!append) {
+        const existingOverlay = container.querySelector('.douban-loading-overlay');
+        if (existingOverlay) existingOverlay.remove();
         const loadingOverlayHTML = `
-            <div class="absolute inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-10">
+            <div class="douban-loading-overlay absolute inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-10">
                 <div class="flex items-center justify-center">
                     <div class="w-6 h-6 border-2 border-pink-500 border-t-transparent rounded-full animate-spin inline-block"></div>
                     <span class="text-pink-500 ml-4">加载中...</span>
@@ -853,13 +870,13 @@ async function renderRecommend(tag, pageLimit, pageStart, append = false) {
                 yearRange: doubanFilterYear,
                 sort: doubanFilterSort,
                 pageStart: pageStart || 0
-            });
+            }, undefined, undefined, undefined, myAbort.signal);
             fetchedRawCount = data.rawCount || 0;
         } else {
             const target = `https://movie.douban.com/j/search_subjects?type=${doubanMovieTvCurrentSwitch}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart || 0}`;
-            data = await fetchDoubanData(target);
+            data = await fetchDoubanData(target, myAbort.signal);
             fetchedRawCount = Array.isArray(data?.subjects) ? data.subjects.length : 0;
-            if (fetchedRawCount === 0 && !append) {
+            if (fetchedRawCount === 0 && !append && mySeq === doubanLoadSeq) {
                 data = await fetchDoubanNewSearchSubjects({
                     channel: doubanChannel,
                     genre: tag || '',
@@ -867,10 +884,12 @@ async function renderRecommend(tag, pageLimit, pageStart, append = false) {
                     yearRange: '',
                     sort: 'U',
                     pageStart: pageStart || 0
-                });
+                }, undefined, undefined, undefined, myAbort.signal);
                 fetchedRawCount = data.rawCount || 0;
             }
         }
+
+        if (mySeq !== doubanLoadSeq) return;
 
         const incoming = Array.isArray(data?.subjects) ? data.subjects : [];
         const freshItems = [];
@@ -891,6 +910,7 @@ async function renderRecommend(tag, pageLimit, pageStart, append = false) {
             renderHeroBanner(doubanLoadedItems);
         }
     } catch (error) {
+        if (mySeq !== doubanLoadSeq || (error && error.name === 'AbortError')) return;
         console.error("获取豆瓣数据失败：", error);
         if (!append) {
             container.innerHTML = `
@@ -903,15 +923,28 @@ async function renderRecommend(tag, pageLimit, pageStart, append = false) {
             showToast('加载更多失败，请稍后重试', 'error');
         }
     } finally {
-        doubanIsLoading = false;
-        updateLoadMoreUI();
+        if (mySeq === doubanLoadSeq) {
+            doubanIsLoading = false;
+            doubanAbortController = null;
+            updateLoadMoreUI();
+        }
     }
 }
 
-async function fetchDoubanData(url) {
-    // 添加超时控制（6秒）
+async function fetchDoubanData(url, externalSignal) {
+    // 添加超时控制（6秒），并支持外部 AbortSignal 取消旧请求
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 6000);
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+        if (externalSignal.aborted) {
+            clearTimeout(timeoutId);
+            const abortErr = new Error('Aborted');
+            abortErr.name = 'AbortError';
+            throw abortErr;
+        }
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
 
     const fetchOptions = {
         signal: controller.signal,
@@ -928,17 +961,20 @@ async function fetchDoubanData(url) {
             PROXY_URL + encodeURIComponent(url);
 
         const response = await fetch(proxiedUrl, fetchOptions);
-        clearTimeout(timeoutId);
-
         if (!response.ok) {
             throw new Error(`HTTP error! Status: ${response.status}`);
         }
-
         return await response.json();
     } catch (err) {
-        clearTimeout(timeoutId);
-        console.error("豆瓣 API 请求失败：", err);
+        if (!err || err.name !== 'AbortError') {
+            console.error("豆瓣 API 请求失败：", err);
+        }
         throw err;
+    } finally {
+        clearTimeout(timeoutId);
+        if (externalSignal) {
+            externalSignal.removeEventListener('abort', onExternalAbort);
+        }
     }
 }
 

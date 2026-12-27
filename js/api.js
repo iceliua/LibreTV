@@ -31,7 +31,12 @@ function parseVodPlayUrlEntries(rawPlayUrl) {
         return { episodes: [], episodeLabels: [] };
     }
 
-    const chosen = parsedSources.find(list => list.some(e => /\.m3u8(\?|$)/i.test(e.url))) || parsedSources[0];
+    const isPlayableMediaUrl = (u) =>
+        /\.m3u8(\?|$|#)/i.test(u) ||
+        /\.(mp4|mkv|webm|mov|m4v)(\?|$|#)/i.test(u) ||
+        /[?&]fmt=direct(?:&|$)/i.test(u) ||
+        /\/stream\?/i.test(u);
+    const chosen = parsedSources.find(list => list.some(e => isPlayableMediaUrl(e.url))) || parsedSources[0];
     return {
         episodes: chosen.map(e => e.url),
         episodeLabels: chosen.map(e => e.label || '')
