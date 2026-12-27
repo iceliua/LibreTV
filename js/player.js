@@ -1047,7 +1047,7 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                 if (startupWatchdogTimer) clearTimeout(startupWatchdogTimer);
                 startupWatchdogTimer = setTimeout(() => {
                     if (!playbackStarted && !window.isSwitchingVideo) {
-                        if (!proxyFallbackTriggered && !isProxiedUrl && /^https?:\/\//i.test(url)) {
+                        if (!proxyFallbackTriggered && !isProxiedUrl && !isAdapterStreamUrl && /^https?:\/\//i.test(url)) {
                             proxyFallbackTriggered = true;
                             const proxyBuilder = window.ProxyAuth?.addAuthToProxyUrl
                                 ? window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(url))
@@ -1138,7 +1138,7 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                                 if (midStreamNetRetries < 2) {
                                     midStreamNetRetries++;
                                     hls.startLoad();
-                                } else if (!proxyFallbackTriggered && !isProxiedUrl && /^https?:\/\//i.test(url)) {
+                                } else if (!proxyFallbackTriggered && !isProxiedUrl && !isAdapterStreamUrl && /^https?:\/\//i.test(url)) {
                                     proxyFallbackTriggered = true;
                                     pendingResumeTime = video.currentTime || 0;
                                     const proxyBuilder = window.ProxyAuth?.addAuthToProxyUrl
@@ -1180,7 +1180,7 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                     // 起播前致命错误
                     switch (data.type) {
                         case Hls.ErrorTypes.NETWORK_ERROR:
-                            if (!proxyFallbackTriggered && !isProxiedUrl && /^https?:\/\//i.test(url)) {
+                            if (!proxyFallbackTriggered && !isProxiedUrl && !isAdapterStreamUrl && /^https?:\/\//i.test(url)) {
                                 proxyFallbackTriggered = true;
                                 const proxyBuilder = window.ProxyAuth?.addAuthToProxyUrl
                                     ? window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(url))

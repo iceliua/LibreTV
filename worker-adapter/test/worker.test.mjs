@@ -1010,3 +1010,62 @@ test('quark-pansou deduplicates multi-version DV/HDR/SDR episodes, prefers SDR, 
     const dvDetail = await (await worker.fetch(new Request(`https://adapter.example/t/tok_d/s/quark-pansou?ac=videolist&ids=${dvOnlyId}`), env)).json();
     assert.ok(dvDetail.list[0].vod_remarks.includes('偏色'));
 });
+
+test('quark-pansou sorts pure numeric 01.mkv..16.mkv in exact order (08 & 10 not last) and /stream retries once on 502', async () => {
+    const numFiles = Array.from({ length: 16 }, (_, i) => {
+        const ep = String(i + 1).padStart(2, '0');
+        return {
+            fid: `nf_${ep}`,
+            file_name: `${ep}.mkv`,
+            dir: false,
+            file_type: 1,
+            obj_category: 'video',
+            size: 5e8,
+            share_fid_token: `tok_${ep}`
+        };
+    }).reverse();
+
+    let segAttempts = 0;
+    globalThis.fetch = async (url, opts = {}) => {
+        const u = String(url);
+        if (u.includes('/share/sharepage/token?')) {
+            return new Response(JSON.stringify({ data: { stoken: 'stk_num', title: '纯数字剧集' } }), {
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+        if (u.includes('/share/sharepage/detail?')) {
+            return new Response(JSON.stringify({ data: { list: numFiles } }), {
+                headers: { 'content-type': 'application/json' }
+            });
+        }
+        if (u === 'https://cdn.example/flaky.ts') {
+            segAttempts++;
+            if (segAttempts === 1) return new Response('bad gateway', { status: 502 });
+            return new Response('TS_OK', { status: 200, headers: { 'content-type': 'video/mp2t' } });
+        }
+        return new Response('not found', { status: 404 });
+    };
+
+    const secret = 'sec_retry';
+    const env = { AUTH_TOKEN: 'tok_r', STREAM_SECRET: secret, QUARK_COOKIE: '__pus=dummy' };
+
+    const shareId = encodeSafeId('s|numShare||纯数字剧集');
+    const detail = await (await worker.fetch(new Request(`https://adapter.example/t/tok_r/s/quark-pansou?ac=videolist&ids=${shareId}`), env)).json();
+    assertLibreTvCompatible(detail);
+    const eps = detail.list[0].vod_play_url.split('$$$')[0].split('#').map(e => e.split('$')[0]);
+    assert.deepEqual(eps, Array.from({ length: 16 }, (_, i) => `第${i + 1}集`));
+    assert.equal(eps[7], '第8集');
+    assert.equal(eps[9], '第10集');
+
+    // /stream auto-retries once on upstream 502
+    const exp = Math.floor(Date.now() / 1000) + 600;
+    const target = 'https://cdn.example/flaky.ts';
+    const sig = hmacHex(secret, `${target}|quark|${exp}`);
+    const retryRes = await worker.fetch(
+        new Request(`https://adapter.example/stream?u=${encodeURIComponent(target)}&src=quark&exp=${exp}&sig=${sig}`),
+        env
+    );
+    assert.equal(retryRes.status, 200);
+    assert.equal(await retryRes.text(), 'TS_OK');
+    assert.equal(segAttempts, 2);
+});

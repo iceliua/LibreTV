@@ -3,7 +3,7 @@
 // 支持：MacCMS JSON 清洗优选 / MacCMS XML 转 JSON / 自定义 JSON 字段映射 / 多源聚合 / 签名 M3U8 播放反代
 // 可直接粘贴到 Cloudflare Workers 网页编辑器，或通过 wrangler deploy 部署。
 
-const VERSION = '1.2.1';
+const VERSION = '1.2.2';
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const QUARK_API_BASE = 'https://drive-pc.quark.cn/1/clouddrive';
 const QUARK_DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
@@ -1326,6 +1326,11 @@ function parseEpisodeInfo(fileName) {
     const base = stripFileExt(String(fileName || '').trim());
     if (!base) return null;
 
+    // 0. 纯数字文件名（如 01.mkv ~ 16.mkv，避免 8/10 被黑名单误伤）
+    const pureNum = base.match(/^0*(\d{1,4})$/);
+    if (pureNum) {
+        return { season: 1, episode: parseInt(pureNum[1], 10) };
+    }
     // 1. 标准 S01E01 / s1e02
     const se = base.match(/S0*(\d{1,2})\s*E0*(\d{1,4})/i);
     if (se) {
@@ -1342,7 +1347,7 @@ function parseEpisodeInfo(fileName) {
         return { season: 1, episode: parseInt(zh[1], 10) };
     }
     // 4. 独立编号（排除年份和常见分辨率/帧率/编码数字）
-    const blacklist = new Set([2160, 1440, 1080, 720, 480, 360, 240, 60, 120, 264, 265, 10, 8]);
+    const blacklist = new Set([2160, 1440, 1080, 720, 480, 360, 240, 60, 120, 264, 265]);
     const nums = Array.from(base.matchAll(/(?:^|[\s._\-\[\(])0*(\d{1,3})(?:$|[\s._\-\]\)])/g));
     if (nums.length > 0) {
         for (let i = nums.length - 1; i >= 0; i--) {
@@ -2950,13 +2955,30 @@ async function handleStreamProxy(request, url, config, execCtx = null) {
 
     let resp;
     let finalUrl;
-    try {
-        ({ resp, finalUrl } = await fetchWithSafeRedirects(targetUrl, reqHeaders, Math.max(config.timeoutMs, 20000)));
-    } catch (err) {
-        if (err?.message === 'BLOCKED_TARGET') {
-            return jsonResponse({ error: '拒绝跳转到内网或非法目标地址' }, 403);
+    let lastFetchErr = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            ({ resp, finalUrl } = await fetchWithSafeRedirects(targetUrl, reqHeaders, Math.max(config.timeoutMs, 20000)));
+            lastFetchErr = null;
+            if (resp.status >= 500 && attempt === 0) {
+                try { await resp.body?.cancel(); } catch {}
+                await sleep(250);
+                continue;
+            }
+            break;
+        } catch (err) {
+            if (err?.message === 'BLOCKED_TARGET') {
+                return jsonResponse({ error: '拒绝跳转到内网或非法目标地址' }, 403);
+            }
+            lastFetchErr = err;
+            if (attempt === 0) {
+                await sleep(250);
+                continue;
+            }
         }
-        return jsonResponse({ error: `流代理请求失败: ${err?.message || err}` }, 502);
+    }
+    if (lastFetchErr) {
+        return jsonResponse({ error: `流代理请求失败: ${lastFetchErr?.message || lastFetchErr}` }, 502);
     }
 
     if (!resp.ok && resp.status !== 206) {
