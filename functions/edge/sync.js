@@ -8,6 +8,58 @@ const MAX_HISTORY_ITEMS = 50;
 const MAX_SEARCH_ITEMS = 10;
 const MAX_SKIP_SETTINGS = 200;
 const MAX_DELETED_HISTORY = 200;
+const MAX_CUSTOM_APIS = 50;
+const MAX_SELECTED_APIS = 100;
+const ALLOWED_PREF_KEYS = [
+    'yellowFilterEnabled',
+    'adFilteringEnabled',
+    'doubanEnabled',
+    'preferredQuality',
+    'videoEnhanceMode'
+];
+
+function sanitizeUserConfig(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const updatedAt = Math.max(0, Number(raw.updatedAt) || 0);
+    const customAPIs = Array.isArray(raw.customAPIs)
+        ? raw.customAPIs
+            .filter(a => a && typeof a === 'object' && String(a.url || '').trim())
+            .slice(0, MAX_CUSTOM_APIS)
+            .map(a => ({
+                name: String(a.name || '').trim().slice(0, 80),
+                url: String(a.url || '').trim().slice(0, 500),
+                detail: String(a.detail || '').trim().slice(0, 500),
+                isAdult: Boolean(a.isAdult)
+            }))
+        : [];
+    const selectedAPIs = Array.isArray(raw.selectedAPIs)
+        ? Array.from(new Set(
+            raw.selectedAPIs
+                .map(s => String(s || '').trim())
+                .filter(Boolean)
+        )).slice(0, MAX_SELECTED_APIS)
+        : [];
+    const prefs = {};
+    if (raw.prefs && typeof raw.prefs === 'object' && !Array.isArray(raw.prefs)) {
+        for (const k of ALLOWED_PREF_KEYS) {
+            if (raw.prefs[k] !== undefined && raw.prefs[k] !== null && raw.prefs[k] !== '') {
+                prefs[k] = String(raw.prefs[k]).slice(0, 32);
+            }
+        }
+    }
+    if (updatedAt <= 0 && customAPIs.length === 0 && selectedAPIs.length === 0 && Object.keys(prefs).length === 0) {
+        return null;
+    }
+    return { updatedAt, customAPIs, selectedAPIs, prefs };
+}
+
+function mergeUserConfig(existingCfg, incomingCfg) {
+    const ext = sanitizeUserConfig(existingCfg);
+    const inc = sanitizeUserConfig(incomingCfg);
+    if (!ext) return inc;
+    if (!inc) return ext;
+    return inc.updatedAt >= ext.updatedAt ? inc : ext;
+}
 
 let tableEnsured = false;
 
@@ -206,10 +258,12 @@ function mergeSettings(existingObj, incomingObj) {
     const mergedSkipEntries = Object.entries({ ...baseSkip, ...incSkip }).slice(-MAX_SKIP_SETTINGS);
     const skipSettings = Object.fromEntries(mergedSkipEntries);
     const deletedHistory = mergeDeletedHistory(base.deletedHistory, inc.deletedHistory);
+    const userConfig = mergeUserConfig(base.userConfig, inc.userConfig);
     return {
         skipSettings,
         favorites: mergeFavorites(base.favorites, inc.favorites),
-        deletedHistory
+        deletedHistory,
+        userConfig
     };
 }
 
@@ -268,7 +322,7 @@ export async function onRequest(context) {
                     keyFingerprint,
                     history: [],
                     searchHistory: [],
-                    settings: { skipSettings: {}, favorites: [], deletedHistory: {} },
+                    settings: { skipSettings: {}, favorites: [], deletedHistory: {}, userConfig: null },
                     updatedAt: 0
                 }, 200, { 'Cache-Control': 'no-store' });
             }
@@ -279,7 +333,7 @@ export async function onRequest(context) {
                 keyFingerprint,
                 history: safeJsonParse(row.history_json, []),
                 searchHistory: safeJsonParse(row.search_history_json, []),
-                settings: safeJsonParse(row.settings_json, { skipSettings: {}, favorites: [], deletedHistory: {} }),
+                settings: safeJsonParse(row.settings_json, { skipSettings: {}, favorites: [], deletedHistory: {}, userConfig: null }),
                 updatedAt: Number(row.updated_at) || 0
             }, 200, { 'Cache-Control': 'no-store' });
         }

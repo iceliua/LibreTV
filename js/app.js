@@ -356,6 +356,7 @@ function updateCustomApi(index) {
     }
     renderCustomAPIsList();
     updateSelectedApiCount();
+    window.CloudSync?.markUserConfigUpdated?.();
     checkAdultAPIsSelected();
     restoreAddCustomApiButtons();
     nameInput.value = '';
@@ -416,6 +417,7 @@ function updateSelectedAPIs() {
 
     // 更新显示选中的API数量
     updateSelectedApiCount();
+    window.CloudSync?.markUserConfigUpdated?.();
 }
 
 // 更新选中的API数量显示
@@ -623,6 +625,7 @@ function addCustomApi() {
     renderCustomAPIsList();
     updateSelectedApiCount();
     checkAdultAPIsSelected();
+    window.CloudSync?.markUserConfigUpdated?.();
     nameInput.value = '';
     urlInput.value = '';
     if (detailInput) detailInput.value = '';
@@ -667,6 +670,7 @@ function removeCustomApi(index) {
 
     // 更新选中的API数量
     updateSelectedApiCount();
+    window.CloudSync?.markUserConfigUpdated?.();
 
     // 重新检查成人API选中状态
     checkAdultAPIsSelected();
@@ -962,6 +966,7 @@ function setupEventListeners() {
     if (yellowFilterToggle) {
         yellowFilterToggle.addEventListener('change', function (e) {
             localStorage.setItem('yellowFilterEnabled', e.target.checked);
+            window.CloudSync?.markUserConfigUpdated?.();
 
             // 控制黄色内容接口的显示状态
             const adultdiv = document.getElementById('adultdiv');
@@ -983,6 +988,7 @@ function setupEventListeners() {
     if (adFilterToggle) {
         adFilterToggle.addEventListener('change', function (e) {
             localStorage.setItem(PLAYER_CONFIG.adFilteringStorage, e.target.checked);
+            window.CloudSync?.markUserConfigUpdated?.();
         });
     }
 }
@@ -2616,6 +2622,7 @@ function clearAllCustomApis() {
     initAPICheckboxes();
     renderCustomAPIsList();
     updateSelectedApiCount();
+    window.CloudSync?.markUserConfigUpdated?.();
     showToast(
         keptAdultApis.length > 0
             ? `已清空 ${regularCount} 个常规自定义API（已保留 ${keptAdultApis.length} 个独立专区源）`
@@ -2769,11 +2776,42 @@ function showImportSourcesModal() {
         localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
         renderCustomAPIsList();
         updateSelectedApiCount();
+        window.CloudSync?.markUserConfigUpdated?.();
         close();
         const extraHint = checkedAdult.length > 0 ? `（含 ${checkedAdult.length} 个 18+ 源已隔离至独立专区）` : '，建议点击“一键测速筛选”选出最快源';
         showToast(`已导入 ${toAdd.length} 个影视源${extraHint}`, 'success');
     };
 }
 window.showImportSourcesModal = showImportSourcesModal;
+
+// 云同步拉取新配置后，立即刷新内存变量与设置面板 UI
+window.refreshSettingsFromStorage = function () {
+    try {
+        const rawCustom = JSON.parse(localStorage.getItem('customAPIs') || '[]');
+        customAPIs = Array.isArray(rawCustom) ? rawCustom : [];
+    } catch {}
+    try {
+        const rawSelected = JSON.parse(localStorage.getItem('selectedAPIs') || '[]');
+        if (Array.isArray(rawSelected)) selectedAPIs = rawSelected;
+    } catch {}
+    try {
+        const yf = document.getElementById('yellowFilterToggle');
+        if (yf && localStorage.getItem('yellowFilterEnabled') !== null) {
+            yf.checked = localStorage.getItem('yellowFilterEnabled') === 'true';
+        }
+        const af = document.getElementById('adFilterToggle');
+        if (af && localStorage.getItem(PLAYER_CONFIG.adFilteringStorage) !== null) {
+            af.checked = localStorage.getItem(PLAYER_CONFIG.adFilteringStorage) === 'true';
+        }
+        const df = document.getElementById('doubanToggle');
+        if (df && localStorage.getItem('doubanEnabled') !== null) {
+            df.checked = localStorage.getItem('doubanEnabled') === 'true';
+        }
+    } catch {}
+    if (typeof initAPICheckboxes === 'function') initAPICheckboxes();
+    if (typeof renderCustomAPIsList === 'function') renderCustomAPIsList();
+    if (typeof updateSelectedApiCount === 'function') updateSelectedApiCount();
+    if (typeof checkAdultAPIsSelected === 'function') checkAdultAPIsSelected();
+};
 
 // 移除Node.js的require语句，因为这是在浏览器环境中运行的

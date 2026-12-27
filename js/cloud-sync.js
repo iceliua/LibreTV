@@ -6,6 +6,14 @@
     const SYNC_FINGERPRINT_STORAGE = 'cloudSyncKeyFingerprint';
     const LEGACY_PROFILE_KEY = 'syncProfileName';
     const CLEARED_AT_KEY = 'historyClearedAt';
+    const CONFIG_UPDATED_AT_KEY = 'userConfigUpdatedAt';
+    const PREF_SYNC_KEYS = [
+        'yellowFilterEnabled',
+        'adFilteringEnabled',
+        'doubanEnabled',
+        'preferredQuality',
+        'videoEnhanceMode'
+    ];
     const PUSH_DEBOUNCE_MS = 2500;
     const SEARCH_KEY = (typeof SEARCH_HISTORY_KEY !== 'undefined') ? SEARCH_HISTORY_KEY : 'videoSearchHistory';
     const SYNC_KEY_HEX_REGEX = /^[0-9a-f]{64}$/;
@@ -153,6 +161,36 @@
         }).filter(Boolean);
     }
 
+    function collectUserConfig() {
+        let customAPIs = [];
+        let selectedAPIs = [];
+        const prefs = {};
+        let updatedAt = 0;
+
+        try {
+            const parsed = JSON.parse(localStorage.getItem('customAPIs') || '[]');
+            if (Array.isArray(parsed)) customAPIs = parsed.slice(0, 50);
+        } catch {}
+        try {
+            const parsed = JSON.parse(localStorage.getItem('selectedAPIs') || '[]');
+            if (Array.isArray(parsed)) selectedAPIs = parsed.slice(0, 100);
+        } catch {}
+        for (const k of PREF_SYNC_KEYS) {
+            try {
+                const v = localStorage.getItem(k);
+                if (v !== null && v !== undefined && v !== '') prefs[k] = String(v);
+            } catch {}
+        }
+        try {
+            updatedAt = Math.max(0, Number(localStorage.getItem(CONFIG_UPDATED_AT_KEY) || '0') || 0);
+        } catch {}
+        // 首次开启同步且本地已有自定义 API（如夸克）时，赋最小有效时间戳 1，避免被空云端覆盖
+        if (updatedAt === 0 && customAPIs.length > 0) {
+            updatedAt = 1;
+        }
+        return { updatedAt, customAPIs, selectedAPIs, prefs };
+    }
+
     function collectLocalPayload() {
         let history = [];
         let searchHistory = [];
@@ -191,8 +229,14 @@
             if (Array.isArray(parsed)) favorites = parsed.slice(0, 120);
         } catch {}
 
+        const userConfig = collectUserConfig();
         const clearedHistoryAt = Number(localStorage.getItem(CLEARED_AT_KEY) || '0') || 0;
-        return { history, searchHistory, settings: { skipSettings, favorites, deletedHistory }, clearedHistoryAt };
+        return {
+            history,
+            searchHistory,
+            settings: { skipSettings, favorites, deletedHistory, userConfig },
+            clearedHistoryAt
+        };
     }
 
     function getHistoryKey(item) {
@@ -356,6 +400,37 @@
             localStorage.setItem('watchFavorites', JSON.stringify(mergedFavs));
         }
 
+        // 5. 合并个人配置（自定义 API / 已选源 / 过滤与画质偏好）
+        const remoteCfg = (remote.settings && remote.settings.userConfig && typeof remote.settings.userConfig === 'object')
+            ? remote.settings.userConfig
+            : null;
+        const localCfg = local.settings.userConfig || { updatedAt: 0, customAPIs: [], selectedAPIs: [], prefs: {} };
+        const remoteCfgTs = remoteCfg ? (Number(remoteCfg.updatedAt) || 0) : 0;
+        const localCfgTs = Number(localCfg.updatedAt) || 0;
+        if (remoteCfg && remoteCfgTs > localCfgTs) {
+            try {
+                if (Array.isArray(remoteCfg.customAPIs)) {
+                    localStorage.setItem('customAPIs', JSON.stringify(remoteCfg.customAPIs));
+                }
+                if (Array.isArray(remoteCfg.selectedAPIs)) {
+                    localStorage.setItem('selectedAPIs', JSON.stringify(remoteCfg.selectedAPIs));
+                }
+                if (remoteCfg.prefs && typeof remoteCfg.prefs === 'object') {
+                    for (const k of PREF_SYNC_KEYS) {
+                        if (remoteCfg.prefs[k] !== undefined && remoteCfg.prefs[k] !== null && remoteCfg.prefs[k] !== '') {
+                            localStorage.setItem(k, String(remoteCfg.prefs[k]));
+                        }
+                    }
+                }
+                localStorage.setItem(CONFIG_UPDATED_AT_KEY, String(remoteCfgTs));
+                if (typeof window.refreshSettingsFromStorage === 'function') {
+                    window.refreshSettingsFromStorage();
+                }
+            } catch {}
+        } else if (localCfgTs > remoteCfgTs) {
+            localHasExtra = true;
+        }
+
         // 刷新页面 UI
         if (typeof renderContinueWatching === 'function') renderContinueWatching();
         if (window.FavoritesManager && typeof window.FavoritesManager.renderHomeSection === 'function') {
@@ -500,6 +575,14 @@
         schedulePush();
     }
 
+    function markUserConfigUpdated() {
+        try {
+            localStorage.setItem(CONFIG_UPDATED_AT_KEY, String(Date.now()));
+        } catch {}
+        if (!isConfigured()) return;
+        schedulePush();
+    }
+
     async function connectWithPassphrase() {
         const input = document.getElementById('syncPassphraseInput');
         const raw = input ? input.value : '';
@@ -564,6 +647,18 @@
             }
             const toggleBtn = document.getElementById('toggleSyncPassBtn');
             if (toggleBtn) toggleBtn.textContent = '显示';
+
+            // 若云端尚无配置而本机有配置（如已添加的夸克自定义源），打上当前时间戳确保立刻上传保存
+            const remoteCfgTs = Number(data?.settings?.userConfig?.updatedAt) || 0;
+            if (remoteCfgTs <= 0) {
+                try {
+                    const localCustom = JSON.parse(localStorage.getItem('customAPIs') || '[]');
+                    const localSelected = JSON.parse(localStorage.getItem('selectedAPIs') || '[]');
+                    if ((Array.isArray(localCustom) && localCustom.length > 0) || (Array.isArray(localSelected) && localSelected.length > 0)) {
+                        localStorage.setItem(CONFIG_UPDATED_AT_KEY, String(Date.now()));
+                    }
+                } catch {}
+            }
 
             isSyncAvailable = true;
             mergeAndSaveLocal(data);
@@ -751,6 +846,7 @@
         pushNow,
         schedulePush,
         markHistoryCleared,
+        markUserConfigUpdated,
         manualSync
     };
 })();
