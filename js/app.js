@@ -2202,39 +2202,13 @@ function saveStringAsFile(content, fileName) {
 }
 
 // ============================================================
-// 通用常规影视 JSON 源清单导入（仅标准 MacCMS HTTP(S) 接口，自动过滤脚本/成人源）
+// 通用影视 JSON 源清单导入（仅校验 HTTP(S) 接口格式与去重）
 // ============================================================
 const MAX_CUSTOM_APIS = 30;
-const ADULT_SOURCE_KEYWORDS = [
-    '成人', '伦理', '福利', '色情', '18+', 'av', '麻豆', '里番', '无码', '有码',
-    '探花', '萝莉', '丝袜', '抖阴', '黄瓜', '香蕉', '性爱',
-    'pornhub', 'xhamster', 'hanime', 'missav', 'tangxin', '糖心'
-];
 
 function normalizeSourceApiUrl(urlStr) {
     if (!urlStr || typeof urlStr !== 'string') return '';
     return urlStr.trim().replace(/\/+$/, '');
-}
-
-function isBlockedAdultOrScriptSource(key, name, url, entry) {
-    if (entry && (entry.adult === true || entry.isAdult === true || entry.mature === true)) {
-        return true;
-    }
-    const lowerUrl = url.toLowerCase();
-    const pathNoQuery = lowerUrl.split('?')[0];
-    if (pathNoQuery.endsWith('.js') || pathNoQuery.endsWith('.py') || pathNoQuery.endsWith('.jar')) {
-        return true;
-    }
-    if (lowerUrl.includes('csp_')) {
-        return true;
-    }
-    const combined = `${key || ''} ${name || ''}`.toLowerCase();
-    return ADULT_SOURCE_KEYWORDS.some(kw => {
-        if (kw === 'av') {
-            return /(?:^|[^a-z])av(?:$|[^a-z])/i.test(combined);
-        }
-        return combined.includes(kw);
-    });
 }
 
 function parseRegularSourcesJson(rawData, existingUrlsSet = new Set()) {
@@ -2281,17 +2255,18 @@ function parseRegularSourcesJson(rawData, existingUrlsSet = new Set()) {
             skippedCount++;
             continue;
         }
-        if (isBlockedAdultOrScriptSource(key, name, rawUrl, entry)) {
-            skippedCount++;
-            continue;
-        }
         const normKey = rawUrl.toLowerCase();
         if (seen.has(normKey)) {
             skippedCount++;
             continue;
         }
         seen.add(normKey);
-        sources.push({ name, url: rawUrl, detail });
+        sources.push({
+            name,
+            url: rawUrl,
+            detail,
+            isAdult: Boolean(entry.adult === true || entry.isAdult === true || entry.mature === true)
+        });
     }
 
     return { sources, skippedCount };
@@ -2333,11 +2308,11 @@ function showImportSourcesModal() {
     modal.innerHTML = `
         <div class="bg-[#0f172a] border border-white/15 rounded-2xl p-6 w-full max-w-xl max-h-[90vh] flex flex-col shadow-2xl">
             <div class="flex items-center justify-between mb-4 flex-none">
-                <h3 class="text-lg font-bold text-white">批量导入常规影视 JSON 源</h3>
+                <h3 class="text-lg font-bold text-white">批量导入影视 JSON 源</h3>
                 <button id="closeImportSourcesBtn" class="text-gray-400 hover:text-white text-2xl leading-none">&times;</button>
             </div>
             <p class="text-xs text-gray-400 mb-3 flex-none">
-                支持标准 MacCMS JSON 接口清单（自动识别 <code class="text-cyan-300">api_site</code> / <code class="text-cyan-300">sites</code> / 数组 / 对象映射）。会自动跳过不兼容的 JS/JAR 爬虫与成人源，仅保存在你的浏览器本地。
+                支持标准 MacCMS JSON 接口清单（自动识别 <code class="text-cyan-300">api_site</code> / <code class="text-cyan-300">sites</code> / 数组 / 对象映射）。仅校验接口格式并自动去重，仅保存在你的浏览器本地。
             </p>
             <div class="flex gap-2 mb-3 flex-none">
                 <input id="importSourceUrlInput" type="text" placeholder="输入远程 JSON 订阅 URL (https://...)"
@@ -2382,13 +2357,13 @@ function showImportSourcesModal() {
             const { sources, skippedCount } = parseRegularSourcesJson(raw, getExistingUrls());
             parsedCandidates = sources;
             if (sources.length === 0) {
-                summaryEl.textContent = `未找到新的常规可用源（已跳过/去重 ${skippedCount} 条）`;
+                summaryEl.textContent = `未找到新的可用源（已跳过/去重 ${skippedCount} 条）`;
                 previewEl.classList.add('hidden');
                 previewEl.innerHTML = '';
                 confirmBtn.classList.add('hidden');
                 return;
             }
-            summaryEl.textContent = `识别到 ${sources.length} 个常规源（已跳过/去重 ${skippedCount} 条）`;
+            summaryEl.textContent = `识别到 ${sources.length} 个新源（已跳过/去重 ${skippedCount} 条）`;
             previewEl.innerHTML = sources.map((s, idx) => `
                 <label class="flex items-center gap-2 p-2 rounded-lg bg-white/5 hover:bg-white/10 cursor-pointer text-xs">
                     <input type="checkbox" class="import-source-cb form-checkbox flex-shrink-0" data-idx="${idx}" checked>
@@ -2453,13 +2428,13 @@ function showImportSourcesModal() {
             return;
         }
         toAdd.forEach(s => {
-            customAPIs.push({ name: s.name, url: s.url, detail: s.detail || '', isAdult: false });
+            customAPIs.push({ name: s.name, url: s.url, detail: s.detail || '', isAdult: Boolean(s.isAdult) });
         });
         localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
         renderCustomAPIsList();
         updateSelectedApiCount();
         close();
-        showToast(`已导入 ${toAdd.length} 个常规影视源，建议点击“一键测速筛选”选出最快源`, 'success');
+        showToast(`已导入 ${toAdd.length} 个影视源，建议点击“一键测速筛选”选出最快源`, 'success');
     };
 }
 window.showImportSourcesModal = showImportSourcesModal;
