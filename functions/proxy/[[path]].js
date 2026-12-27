@@ -98,7 +98,7 @@ export async function onRequest(context) {
     }
 
     function isCacheableJsonApi(target) {
-        return target.includes('ac=videolist') || target.includes('movie.douban.com/j/');
+        return target.includes('ac=videolist') || target.includes('ac=detail') || target.includes('movie.douban.com/j/');
     }
 
     function isBinaryContent(target, contentType) {
@@ -236,9 +236,9 @@ export async function onRequest(context) {
             'User-Agent': getRandomUserAgent(),
             'Accept': isDoubanImageUrl(target) ? 'image/avif,image/webp,image/*,*/*;q=0.8' : '*/*',
             'Accept-Language': request.headers.get('Accept-Language') || 'zh-CN,zh;q=0.9,en;q=0.8',
-            'Referer': isDoubanImageUrl(target)
+            'Referer': (isDoubanImageUrl(target) || target.includes('douban.com'))
                 ? 'https://movie.douban.com/'
-                : (request.headers.get('Referer') || new URL(target).origin)
+                : `${new URL(target).origin}/`
         });
 
         const controller = new AbortController();

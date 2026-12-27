@@ -1,8 +1,9 @@
 // 豆瓣热门电影电视剧推荐功能
 
 // 豆瓣标签列表 - 修改为默认标签
-let defaultMovieTags = ['热门', '最新', '经典', '豆瓣高分', '冷门佳片', '华语', '欧美', '韩国', '日本', '动作', '喜剧', '日综', '爱情', '科幻', '悬疑', '恐怖', '治愈'];
+let defaultMovieTags = ['热门', '最新', '经典', '豆瓣高分', '科幻', '动作', '喜剧', '悬疑', '爱情', '恐怖', '冷门佳片', '华语', '欧美', '韩国', '日本', '治愈'];
 let defaultTvTags = ['热门', '美剧', '英剧', '韩剧', '日剧', '国产剧', '港剧', '日本动画', '综艺', '纪录片'];
+const DOUBAN_MOVIE_GENRE_TAGS = new Set(['科幻', '动作', '喜剧', '爱情', '悬疑', '恐怖', '动画', '犯罪', '惊悚', '战争', '奇幻', '冒险', '剧情', '纪录片']);
 
 // 用户标签列表 - 存储用户实际使用的标签（包含保留的系统标签和用户添加的自定义标签）
 let movieTags = [];
@@ -239,11 +240,41 @@ function goHeroSlide(idx) {
     updateHeroSlide();
 }
 
+function updateQuickCategoryActiveState(type, tag) {
+    const quickCats = document.getElementById('homeQuickCategories');
+    if (!quickCats) return;
+    const activeClasses = ['bg-cyan-500', 'text-black', 'border-cyan-400', 'font-semibold'];
+    const inactiveClasses = ['bg-white/10', 'hover:bg-cyan-500', 'hover:text-black', 'text-gray-200', 'border-white/10'];
+    quickCats.querySelectorAll('[data-quick-type][data-quick-tag]').forEach(btn => {
+        const isMatch = btn.dataset.quickType === type && btn.dataset.quickTag === tag;
+        if (isMatch) {
+            btn.classList.remove(...inactiveClasses);
+            btn.classList.add(...activeClasses);
+        } else {
+            btn.classList.remove(...activeClasses);
+            btn.classList.add(...inactiveClasses);
+        }
+    });
+}
+
 function jumpToDoubanCategory(type, tag) {
     if (type !== 'movie' && type !== 'tv') return;
     doubanMovieTvCurrentSwitch = type;
     doubanCurrentTag = tag || '热门';
     doubanPageStart = 0;
+
+    const area = document.getElementById('doubanArea');
+    if (localStorage.getItem('doubanEnabled') !== 'true') {
+        localStorage.setItem('doubanEnabled', 'true');
+        const doubanToggle = document.getElementById('doubanToggle');
+        if (doubanToggle) {
+            doubanToggle.checked = true;
+            const toggleBg = doubanToggle.nextElementSibling;
+            const toggleDot = toggleBg?.nextElementSibling;
+            if (toggleBg) toggleBg.classList.add('bg-pink-600');
+            if (toggleDot) toggleDot.classList.add('translate-x-6');
+        }
+    }
 
     const movieToggle = document.getElementById('douban-movie-toggle');
     const tvToggle = document.getElementById('douban-tv-toggle');
@@ -261,9 +292,9 @@ function jumpToDoubanCategory(type, tag) {
         }
     }
 
+    updateQuickCategoryActiveState(type, doubanCurrentTag);
     renderDoubanTags();
     renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
-    const area = document.getElementById('doubanArea');
     if (area) {
         area.classList.remove('hidden');
         area.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -540,10 +571,28 @@ function fetchDoubanTags() {
         });
 }
 
+async function fetchDoubanNewSearchSubjects(type, tag, pageLimit, pageStart) {
+    const typeTag = type === 'tv' ? '电视剧' : '电影';
+    const url = `https://movie.douban.com/j/new_search_subjects?sort=U&range=0,10&tags=${encodeURIComponent(typeTag)}&genres=${encodeURIComponent(tag)}&start=${pageStart}`;
+    const raw = await fetchDoubanData(url);
+    const list = Array.isArray(raw?.data) ? raw.data : [];
+    return {
+        subjects: list.slice(0, pageLimit).map(item => ({
+            id: item.id,
+            title: item.title || '',
+            rate: item.rate || '',
+            url: item.url || '',
+            cover: item.cover || ''
+        }))
+    };
+}
+
 // 渲染热门推荐内容
-function renderRecommend(tag, pageLimit, pageStart) {
+async function renderRecommend(tag, pageLimit, pageStart) {
     const container = document.getElementById("douban-results");
     if (!container) return;
+
+    updateQuickCategoryActiveState(doubanMovieTvCurrentSwitch, tag);
 
     const loadingOverlayHTML = `
         <div class="absolute inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-10">
@@ -556,26 +605,32 @@ function renderRecommend(tag, pageLimit, pageStart) {
 
     container.classList.add("relative");
     container.insertAdjacentHTML('beforeend', loadingOverlayHTML);
-    
-    const target = `https://movie.douban.com/j/search_subjects?type=${doubanMovieTvCurrentSwitch}&tag=${tag}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`;
-    
-    // 使用通用请求函数
-    fetchDoubanData(target)
-        .then(data => {
-            renderDoubanCards(data, container);
-            if (pageStart === 0 && Array.isArray(data?.subjects) && data.subjects.length > 0 && heroSlides.length === 0) {
-                renderHeroBanner(data.subjects);
+
+    const target = `https://movie.douban.com/j/search_subjects?type=${doubanMovieTvCurrentSwitch}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`;
+
+    try {
+        let data;
+        if (doubanMovieTvCurrentSwitch === 'movie' && DOUBAN_MOVIE_GENRE_TAGS.has(tag)) {
+            data = await fetchDoubanNewSearchSubjects('movie', tag, pageLimit, pageStart);
+        } else {
+            data = await fetchDoubanData(target);
+            if (!data || !Array.isArray(data.subjects) || data.subjects.length === 0) {
+                data = await fetchDoubanNewSearchSubjects(doubanMovieTvCurrentSwitch, tag, pageLimit, pageStart);
             }
-        })
-        .catch(error => {
-            console.error("获取豆瓣数据失败：", error);
-            container.innerHTML = `
-                <div class="col-span-full text-center py-8">
-                    <div class="text-red-400">❌ 获取豆瓣数据失败，请稍后重试</div>
-                    <div class="text-gray-500 text-sm mt-2">提示：使用VPN可能有助于解决此问题</div>
-                </div>
-            `;
-        });
+        }
+        renderDoubanCards(data, container);
+        if (pageStart === 0 && Array.isArray(data?.subjects) && data.subjects.length > 0 && heroSlides.length === 0) {
+            renderHeroBanner(data.subjects);
+        }
+    } catch (error) {
+        console.error("获取豆瓣数据失败：", error);
+        container.innerHTML = `
+            <div class="col-span-full text-center py-8">
+                <div class="text-red-400">❌ 获取豆瓣数据失败，请稍后重试</div>
+                <div class="text-gray-500 text-sm mt-2">提示：使用VPN可能有助于解决此问题</div>
+            </div>
+        `;
+    }
 }
 
 async function fetchDoubanData(url) {

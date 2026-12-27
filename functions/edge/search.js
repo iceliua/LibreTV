@@ -5,7 +5,7 @@ import { validateEdgeAuth, jsonResponse, corsPreflightResponse } from '../../edg
 import { BUILTIN_API_SITES, DEFAULT_EDGE_SOURCES } from '../../edge-lib/sites.js';
 import { scoreSearchResult, groupSearchResults } from '../../edge-lib/search-core.js';
 
-const SOURCE_TIMEOUT_MS = 4500;
+const SOURCE_TIMEOUT_MS = 6500;
 const EDGE_CACHE_TTL = 300; // 5 分钟
 const BANNED_CATEGORIES = [
     '伦理', '理论片', '三级', '福利', '里番', '门事件', '萝莉', '制服诱惑', '国产传媒',
@@ -143,11 +143,12 @@ export async function onRequest(context) {
         : [];
     const yellowFilter = url.searchParams.get('yellowFilter') !== 'false';
 
-    // 解析内置源列表
+    // 解析内置源列表：仅当内置源和自定义源都未传时才回退默认内置源
+    const customParam = url.searchParams.get('custom');
     const sourcesParam = (url.searchParams.get('sources') || '').trim();
     const requestedCodes = sourcesParam
         ? sourcesParam.split(',').map(s => s.trim()).filter(Boolean)
-        : [...DEFAULT_EDGE_SOURCES];
+        : (customParam ? [] : [...DEFAULT_EDGE_SOURCES]);
 
     const resolvedSources = [];
     const addedCodes = new Set();
@@ -163,7 +164,6 @@ export async function onRequest(context) {
     }
 
     // 解析自定义源（可选，最多 15 个）
-    const customParam = url.searchParams.get('custom');
     if (customParam) {
         try {
             const customArr = JSON.parse(customParam);

@@ -155,58 +155,13 @@ function initAPICheckboxes() {
     });
     container.appendChild(normaldiv);
 
-    // 添加成人API列表
-    addAdultAPI();
-
-    // 初始检查成人内容状态
+    // 电视点播页与 18+ 专区彻底分离：此处不再渲染内置成人源，仅保留常规影视源
     checkAdultAPIsSelected();
 }
 
-// 添加成人API列表
+// 兼容保留空实现：成人源已独立至 adult.html 专区，不再混入电视点播页
 function addAdultAPI() {
-    // 仅在隐藏设置为false时添加成人API组
-    if (!HIDE_BUILTIN_ADULT_APIS && (localStorage.getItem('yellowFilterEnabled') === 'false')) {
-        const container = document.getElementById('apiCheckboxes');
-
-        // 添加成人API组标题
-        const adultdiv = document.createElement('div');
-        adultdiv.id = 'adultdiv';
-        adultdiv.className = 'grid grid-cols-2 gap-2';
-        const adultTitle = document.createElement('div');
-        adultTitle.className = 'api-group-title adult';
-        adultTitle.innerHTML = `黄色资源采集站 <span class="adult-warning">
-            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-            </svg>
-        </span>`;
-        adultdiv.appendChild(adultTitle);
-
-        // 创建成人API源的复选框
-        Object.keys(API_SITES).forEach(apiKey => {
-            const api = API_SITES[apiKey];
-            if (!api.adult) return; // 仅添加成人内容API
-
-            const checked = selectedAPIs.includes(apiKey);
-
-            const checkbox = document.createElement('div');
-            checkbox.className = 'flex items-center';
-            checkbox.innerHTML = `
-                <input type="checkbox" id="api_${apiKey}" 
-                       class="form-checkbox h-3 w-3 text-blue-600 bg-[#222] border border-[#333] api-adult" 
-                       ${checked ? 'checked' : ''} 
-                       data-api="${apiKey}">
-                <label for="api_${apiKey}" class="ml-1 text-xs text-pink-400 truncate">${api.name}</label>
-            `;
-            adultdiv.appendChild(checkbox);
-
-            // 添加事件监听器
-            checkbox.querySelector('input').addEventListener('change', function () {
-                updateSelectedAPIs();
-                checkAdultAPIsSelected();
-            });
-        });
-        container.appendChild(adultdiv);
-    }
+    return;
 }
 
 // 检查是否有成人API被选中
@@ -278,15 +233,35 @@ function renderCustomAPIsList() {
         const adultTag = api.isAdult ? '<span class="text-xs text-pink-400 mr-1">(18+)</span>' : '';
         // 新增 detail 地址显示
         const detailLine = api.detail ? `<div class="text-xs text-gray-400 truncate">detail: ${api.detail}</div>` : '';
+        if (api.isAdult) {
+            apiItem.innerHTML = `
+                <div class="flex items-center flex-1 min-w-0">
+                    <div class="flex-1 min-w-0 pl-1">
+                        <div class="text-xs font-medium ${textColorClass} truncate">
+                            ${adultTag}${api.name}
+                        </div>
+                        <div class="text-xs text-gray-500 truncate">${api.url}</div>
+                        ${detailLine}
+                    </div>
+                </div>
+                <div class="flex items-center flex-shrink-0">
+                    <a href="adult.html" class="text-[10px] px-1.5 py-0.5 rounded bg-pink-500/20 hover:bg-pink-500/35 text-pink-300 border border-pink-400/30 mr-1 whitespace-nowrap">进专区</a>
+                    <button class="text-blue-500 hover:text-blue-700 text-xs px-1" onclick="editCustomApi(${index})">✎</button>
+                    <button class="text-red-500 hover:text-red-700 text-xs px-1" onclick="removeCustomApi(${index})">✕</button>
+                </div>
+            `;
+            container.appendChild(apiItem);
+            return;
+        }
         apiItem.innerHTML = `
             <div class="flex items-center flex-1 min-w-0">
                 <input type="checkbox" id="custom_api_${index}" 
-                       class="form-checkbox h-3 w-3 text-blue-600 mr-1 ${api.isAdult ? 'api-adult' : ''}" 
+                       class="form-checkbox h-3 w-3 text-blue-600 mr-1" 
                        ${selectedAPIs.includes('custom_' + index) ? 'checked' : ''} 
                        data-custom-index="${index}">
                 <div class="flex-1 min-w-0">
                     <div class="text-xs font-medium ${textColorClass} truncate">
-                        ${adultTag}${api.name}
+                        ${api.name}
                     </div>
                     <div class="text-xs text-gray-500 truncate">${api.url}</div>
                     ${detailLine}
@@ -349,7 +324,12 @@ function updateCustomApi(index) {
     // 保存 detail 字段
     customAPIs[index] = { name, url, detail, isAdult };
     localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
+    if (isAdult) {
+        selectedAPIs = selectedAPIs.filter(id => id !== 'custom_' + index);
+        localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
+    }
     renderCustomAPIsList();
+    updateSelectedApiCount();
     checkAdultAPIsSelected();
     restoreAddCustomApiButtons();
     nameInput.value = '';
@@ -357,7 +337,11 @@ function updateCustomApi(index) {
     if (detailInput) detailInput.value = '';
     if (isAdultInput) isAdultInput.checked = false;
     document.getElementById('addCustomApiForm').classList.add('hidden');
-    showToast('已更新自定义API: ' + name, 'success');
+    if (isAdult) {
+        showToast(`已更新成人源「${name}」，请前往顶部「🔞 专区」独立浏览观看`, 'success');
+    } else {
+        showToast('已更新自定义API: ' + name, 'success');
+    }
 }
 
 // 取消编辑自定义API
@@ -604,8 +588,10 @@ function addCustomApi() {
     customAPIs.push({ name, url, detail, isAdult });
     localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
     const newApiIndex = customAPIs.length - 1;
-    selectedAPIs.push('custom_' + newApiIndex);
-    localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
+    if (!isAdult) {
+        selectedAPIs.push('custom_' + newApiIndex);
+        localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
+    }
 
     // 重新渲染自定义API列表
     renderCustomAPIsList();
@@ -616,7 +602,11 @@ function addCustomApi() {
     if (detailInput) detailInput.value = '';
     if (isAdultInput) isAdultInput.checked = false;
     document.getElementById('addCustomApiForm').classList.add('hidden');
-    showToast('已添加自定义API: ' + name, 'success');
+    if (isAdult) {
+        showToast(`已添加成人源「${name}」，请前往顶部「🔞 专区」独立浏览观看`, 'success');
+    } else {
+        showToast('已添加自定义API: ' + name, 'success');
+    }
 }
 
 // 移除自定义API
@@ -1262,14 +1252,21 @@ async function search(extraAliases = []) {
         showToast('请输入搜索内容', 'info');
         return;
     }
-    if (selectedAPIs.length === 0) {
-        showToast('请至少选择一个API源', 'warning');
+    const tvSelectedAPIs = selectedAPIs.filter(id => {
+        if (id.startsWith('custom_')) {
+            const info = getCustomApiInfo(id.replace('custom_', ''));
+            return info && !info.isAdult;
+        }
+        return API_SITES[id] && !API_SITES[id].adult;
+    });
+    if (tvSelectedAPIs.length === 0) {
+        showToast('当前未选择常规影视源，请在设置中勾选常规源（成人源请前往顶部「🔞 专区」）', 'warning');
         return;
     }
 
     hideSearchSuggest();
     const searchSeq = ++currentSearchSeq;
-    const totalSources = selectedAPIs.length;
+    const totalSources = tvSelectedAPIs.length;
     const yellowFilterEnabled = localStorage.getItem('yellowFilterEnabled') === 'true';
     const banned = [
         '伦理', '理论片', '三级', '福利', '里番', '门事件', '萝莉', '制服诱惑', '国产传媒',
@@ -1316,8 +1313,8 @@ async function search(extraAliases = []) {
     // 1. 优先尝试 Cloudflare Edge 单接口聚合搜索
     let edgeSucceeded = false;
     try {
-        const builtinSources = selectedAPIs.filter(id => !id.startsWith('custom_'));
-        const customSourceObjs = selectedAPIs
+        const builtinSources = tvSelectedAPIs.filter(id => !id.startsWith('custom_'));
+        const customSourceObjs = tvSelectedAPIs
             .filter(id => id.startsWith('custom_'))
             .map(id => {
                 const idx = id.replace('custom_', '');
@@ -1340,7 +1337,7 @@ async function search(extraAliases = []) {
             : rawEdgeUrl;
 
         const controller = new AbortController();
-        const edgeTimer = setTimeout(() => controller.abort(), 7500);
+        const edgeTimer = setTimeout(() => controller.abort(), 9500);
         const edgeResp = await fetch(signedEdgeUrl, { signal: controller.signal });
         clearTimeout(edgeTimer);
 
@@ -1387,7 +1384,7 @@ async function search(extraAliases = []) {
     }
 
     try {
-        const searchPromises = selectedAPIs.map(async (apiId) => {
+        const searchPromises = tvSelectedAPIs.map(async (apiId) => {
             try {
                 const results = await searchByAPIAndKeyWord(apiId, query);
                 if (searchSeq !== currentSearchSeq) return;
