@@ -409,6 +409,10 @@ function initializePageContent() {
     document.title = currentVideoTitle + ' - LibreTV播放器';
     document.getElementById('videoTitle').textContent = currentVideoTitle;
 
+    // 初始化画质增强滤镜按钮与状态
+    applyEnhanceMode();
+    populateQualitySelect(null);
+
     // 初始化播放器
     if (videoUrl) {
         initPlayer(videoUrl);
@@ -620,6 +624,7 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
         levelLoadingMaxRetry: 3,
         levelLoadingRetryDelay: 1000,
         startLevel: -1,
+        capLevelToPlayerSize: false,
         abrEwmaDefaultEstimate: 500000,
         abrBandWidthFactor: 0.95,
         abrBandWidthUpFactor: 0.7,
@@ -759,9 +764,27 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                 video.disableRemotePlayback = false;
 
                 hls.on(Hls.Events.MANIFEST_PARSED, function () {
+                    populateQualitySelect(hls);
+                    if ((localStorage.getItem('preferredQuality') || 'highest') === 'highest' && Array.isArray(hls.levels) && hls.levels.length > 1) {
+                        const bestIdx = getHighestHlsLevelIndex(hls);
+                        if (bestIdx >= 0) {
+                            hls.currentLevel = bestIdx;
+                            hls.nextLevel = bestIdx;
+                        }
+                    }
                     video.play().catch(e => {
                     });
                 });
+
+                video.addEventListener('loadedmetadata', function () {
+                    const detected = formatResolutionLabel(video.videoHeight);
+                    if (detected) {
+                        lastDetectedResolution = detected;
+                        updateQualityOptionResolutionSuffix();
+                    }
+                });
+
+                applyEnhanceMode();
 
                 hls.on(Hls.Events.ERROR, function (event, data) {
                     // 增加错误计数
@@ -1133,6 +1156,133 @@ const ASPECT_MODES = [
     { key: '4-3', label: '4:3', cls: 'aspect-mode-4-3' }
 ];
 let currentAspectIndex = 0;
+
+let preferredQuality = localStorage.getItem('preferredQuality') || 'highest';
+const ENHANCE_MODES = [
+    { key: 'default', label: '标准', cls: '' },
+    { key: 'sharpen', label: '清晰锐化', cls: 'video-enhance-sharpen' },
+    { key: 'vivid', label: '影院鲜艳', cls: 'video-enhance-vivid' },
+    { key: 'soft', label: '柔和护眼', cls: 'video-enhance-soft' }
+];
+let currentEnhanceIndex = Math.max(0, ENHANCE_MODES.findIndex(m => m.key === (localStorage.getItem('videoEnhanceMode') || 'default')));
+let lastDetectedResolution = '';
+
+function formatResolutionLabel(height) {
+    const h = parseInt(height, 10) || 0;
+    if (h >= 2160) return '4K';
+    if (h >= 1080) return '1080P';
+    if (h >= 720) return '720P';
+    if (h > 0) return `${h}P`;
+    return '';
+}
+
+function applyEnhanceMode() {
+    const mode = ENHANCE_MODES[currentEnhanceIndex] || ENHANCE_MODES[0];
+    const playerEl = document.getElementById('player');
+    if (playerEl) {
+        ENHANCE_MODES.forEach(m => { if (m.cls) playerEl.classList.remove(m.cls); });
+        if (mode.cls) playerEl.classList.add(mode.cls);
+    }
+    const btn = document.getElementById('enhanceModeBtn');
+    if (btn) btn.textContent = `增强: ${mode.label}`;
+}
+
+function cycleEnhanceMode() {
+    currentEnhanceIndex = (currentEnhanceIndex + 1) % ENHANCE_MODES.length;
+    const mode = ENHANCE_MODES[currentEnhanceIndex];
+    try { localStorage.setItem('videoEnhanceMode', mode.key); } catch {}
+    applyEnhanceMode();
+    if (typeof showShortcutHint === 'function') {
+        showShortcutHint(`画质增强: ${mode.label}`, 'fullscreen');
+    }
+}
+window.cycleEnhanceMode = cycleEnhanceMode;
+
+function getHighestHlsLevelIndex(hls) {
+    if (!hls || !Array.isArray(hls.levels) || hls.levels.length === 0) return -1;
+    let bestIdx = 0;
+    let bestScore = -1;
+    hls.levels.forEach((lvl, idx) => {
+        const h = parseInt(lvl?.height, 10) || 0;
+        const br = parseInt(lvl?.bitrate, 10) || 0;
+        const score = h * 1e7 + br;
+        if (score > bestScore) {
+            bestScore = score;
+            bestIdx = idx;
+        }
+    });
+    return bestIdx;
+}
+
+function updateQualityOptionResolutionSuffix() {
+    const select = document.getElementById('qualitySelect');
+    if (!select) return;
+    const suffix = lastDetectedResolution ? ` (${lastDetectedResolution})` : '';
+    const highestOpt = select.querySelector('option[value="highest"]');
+    const autoOpt = select.querySelector('option[value="auto"]');
+    if (highestOpt) highestOpt.textContent = `画质: 最高优先${select.value === 'highest' ? suffix : ''}`;
+    if (autoOpt) autoOpt.textContent = `画质: 自动${select.value === 'auto' ? suffix : ''}`;
+}
+
+function populateQualitySelect(hls) {
+    const select = document.getElementById('qualitySelect');
+    if (!select) return;
+    const savedPref = localStorage.getItem('preferredQuality') || 'highest';
+    preferredQuality = savedPref;
+
+    let html = `<option value="highest">画质: 最高优先</option><option value="auto">画质: 自动</option>`;
+    if (hls && Array.isArray(hls.levels) && hls.levels.length > 1) {
+        const sorted = hls.levels
+            .map((lvl, idx) => ({
+                idx,
+                height: parseInt(lvl?.height, 10) || 0,
+                bitrate: parseInt(lvl?.bitrate, 10) || 0
+            }))
+            .sort((a, b) => (b.height - a.height) || (b.bitrate - a.bitrate));
+        sorted.forEach(item => {
+            const label = item.height > 0 ? formatResolutionLabel(item.height) : `${Math.round(item.bitrate / 1000)}k`;
+            html += `<option value="${item.idx}">清晰度: ${label}</option>`;
+        });
+    }
+    select.innerHTML = html;
+    select.value = (savedPref === 'auto') ? 'auto' : 'highest';
+    updateQualityOptionResolutionSuffix();
+}
+
+function onQualitySelectChange(val) {
+    const select = document.getElementById('qualitySelect');
+    if (val === 'highest') {
+        preferredQuality = 'highest';
+        try { localStorage.setItem('preferredQuality', 'highest'); } catch {}
+        if (currentHls && Array.isArray(currentHls.levels) && currentHls.levels.length > 1) {
+            const bestIdx = getHighestHlsLevelIndex(currentHls);
+            currentHls.currentLevel = bestIdx;
+            currentHls.nextLevel = bestIdx;
+        }
+        updateQualityOptionResolutionSuffix();
+        if (typeof showToast === 'function') showToast('已设为优先最高画质', 'info');
+        return;
+    }
+    if (val === 'auto') {
+        preferredQuality = 'auto';
+        try { localStorage.setItem('preferredQuality', 'auto'); } catch {}
+        if (currentHls) {
+            currentHls.currentLevel = -1;
+            currentHls.nextLevel = -1;
+        }
+        updateQualityOptionResolutionSuffix();
+        if (typeof showToast === 'function') showToast('已切换为自动画质', 'info');
+        return;
+    }
+    const idx = parseInt(val, 10);
+    if (!isNaN(idx) && currentHls && Array.isArray(currentHls.levels) && currentHls.levels[idx]) {
+        currentHls.currentLevel = idx;
+        currentHls.nextLevel = idx;
+        const optText = select?.selectedOptions?.[0]?.textContent || `${idx}`;
+        if (typeof showToast === 'function') showToast(`已切换${optText}`, 'info');
+    }
+}
+window.onQualitySelectChange = onQualitySelectChange;
 
 function cycleAspectRatio() {
     currentAspectIndex = (currentAspectIndex + 1) % ASPECT_MODES.length;

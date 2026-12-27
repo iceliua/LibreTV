@@ -14,7 +14,7 @@
     <link rel="manifest" href="manifest.json">
     
     <link rel="stylesheet" href="css/tailwind.min.css?v=20261226v3">
-    <link rel="stylesheet" href="css/styles.css?v=20261226v4">
+    <link rel="stylesheet" href="css/styles.css?v=20261227v1">
     <link rel="stylesheet" href="css/index.css?v=20261226v3">
 </head>
 <body class="page-bg text-white">
@@ -194,6 +194,19 @@
                     </div>
                 </div>
 
+                <!-- 优先最高画质开关 -->
+                <div class="flex items-center justify-between mb-3 pb-3 border-b border-white/10">
+                    <div>
+                        <label class="text-sm font-medium text-gray-400">优先最高画质</label>
+                        <p class="text-xs text-gray-500 mt-1">多码率源自动锁定最高清晰度（如 1080P/4K）</p>
+                    </div>
+                    <div class="relative inline-block w-12 align-middle select-none">
+                        <input type="checkbox" id="highQualityToggle" class="opacity-0 absolute w-full h-full cursor-pointer z-10">
+                        <div class="toggle-bg bg-[#333] w-12 h-6 rounded-full transition-colors duration-300 ease-in-out"></div>
+                        <div class="toggle-dot absolute w-5 h-5 bg-white rounded-full top-0.5 left-0.5 transition-transform duration-300 ease-in-out"></div>
+                    </div>
+                </div>
+
                 <!-- 智能联想提示 -->
                 <p class="text-[11px] text-gray-500 leading-relaxed">
                     智能搜索联想默认使用豆瓣（零配置可用）；如需 TMDB 多语种/英文联想，可在 Cloudflare Pages 环境变量添加 <code class="text-cyan-300">TMDB_API_KEY</code> 或 <code class="text-cyan-300">TMDB_TOKEN</code>。
@@ -365,36 +378,71 @@
                 </div>
             </div>
             
-            <!-- 豆瓣热门推荐区域: 默认隐藏，现在位于搜索区域下方，调整宽度 -->
+            <!-- 豆瓣热门推荐与片库筛选区域 -->
             <div id="doubanArea" class="w-full my-8 hidden">
                 <div class="mx-auto max-w-screen-xl px-2">
-                    <!-- 改进标题和标签区域布局 -->
                     <div class="mb-4">
-                        <!-- 标题和刷新按钮一行 -->
-                        <div class="flex items-center justify-between mb-4">
-                            <div class="flex items-center">
-                                <h2 class="text-xl font-bold text-white mr-4">豆瓣热门</h2>
-                                <!-- 添加电影/电视剧切换开关 -->
-                                <div class="flex items-center bg-[#222] rounded-full p-1">
-                                    <button id="douban-movie-toggle" class="px-3 py-1 text-sm rounded-full bg-pink-600 text-white">电影</button>
-                                    <button id="douban-tv-toggle" class="px-3 py-1 text-sm rounded-full text-gray-300 hover:text-white">电视剧</button>
+                        <!-- 标题、频道切换与操作栏 -->
+                        <div class="flex flex-wrap items-center justify-between gap-3 mb-3">
+                            <div class="flex flex-wrap items-center gap-3">
+                                <h2 class="text-xl font-bold text-white">片库筛选</h2>
+                                <div id="doubanChannelBar" class="channel-switch-bar">
+                                    <button type="button" id="douban-movie-toggle" data-channel="movie" class="channel-tab is-active">电影</button>
+                                    <button type="button" id="douban-tv-toggle" data-channel="tv" class="channel-tab">电视剧</button>
+                                    <button type="button" data-channel="variety" class="channel-tab">综艺</button>
+                                    <button type="button" data-channel="anime" class="channel-tab">动漫</button>
+                                    <button type="button" data-channel="doc" class="channel-tab">纪录片</button>
                                 </div>
                             </div>
-                            <button id="douban-refresh" class="text-sm px-3 py-1 bg-pink-600 hover:bg-pink-700 text-white rounded-lg flex items-center gap-1">
-                                <span>换一批</span>
-                                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
-                                </svg>
-                            </button>
+                            <div class="flex items-center gap-2">
+                                <button type="button" id="doubanFilterResetBtn" class="filter-pill hidden">重置筛选</button>
+                                <button type="button" id="doubanFilterToggleBtn" class="filter-pill">筛选 ▾</button>
+                                <button type="button" id="douban-refresh" class="text-sm px-3 py-1 bg-pink-600 hover:bg-pink-700 text-white rounded-lg flex items-center gap-1">
+                                    <span>换一批</span>
+                                    <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                                    </svg>
+                                </button>
+                            </div>
                         </div>
-                        <!-- 分类标签独立成行，添加滚动支持以适应移动设备 -->
-                        <div class="overflow-x-auto pb-2">
+
+                        <!-- 多维筛选面板（类型 / 地区 / 年份 / 排序） -->
+                        <div id="doubanFilterPanel" class="filter-panel-box">
+                            <div class="filter-row">
+                                <span class="filter-row-label">类型</span>
+                                <div id="doubanGenreRow" class="flex items-center gap-1.5 overflow-x-auto pb-1 thin-x-scroll flex-1 min-w-0"></div>
+                            </div>
+                            <div class="filter-row">
+                                <span class="filter-row-label">地区</span>
+                                <div id="doubanCountryRow" class="flex items-center gap-1.5 overflow-x-auto pb-1 thin-x-scroll flex-1 min-w-0"></div>
+                            </div>
+                            <div class="filter-row">
+                                <span class="filter-row-label">年份</span>
+                                <div id="doubanYearRow" class="flex items-center gap-1.5 overflow-x-auto pb-1 thin-x-scroll flex-1 min-w-0"></div>
+                            </div>
+                            <div class="filter-row">
+                                <span class="filter-row-label">排序</span>
+                                <div id="doubanSortRow" class="flex items-center gap-1.5 overflow-x-auto pb-1 thin-x-scroll flex-1 min-w-0"></div>
+                            </div>
+                        </div>
+
+                        <!-- 快捷标签栏（保留管理标签入口） -->
+                        <div class="overflow-x-auto pb-2 thin-x-scroll">
                             <div id="douban-tags" class="flex space-x-2 min-w-max"></div>
                         </div>
                     </div>
                     
                     <!-- 推荐内容 -->
                     <div id="douban-results" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-3"></div>
+
+                    <!-- 底部加载更多与统计栏 -->
+                    <div id="doubanMoreBar" class="douban-more-bar">
+                        <span id="doubanLoadSummary" class="text-xs text-gray-400">已加载 0 部</span>
+                        <div class="flex items-center gap-2">
+                            <button id="doubanLoadMoreBtn" type="button" class="douban-load-more-btn">查看更多 / 加载更多 ↓</button>
+                            <button id="doubanScrollTopBtn" type="button" class="filter-pill">↑ 顶部</button>
+                        </div>
+                    </div>
                 </div>
             </div>
             
@@ -551,12 +599,12 @@
     <script src="js/customer_site.js?v=20261226v3"></script>
     <script src="js/ui.js?v=20261226v3"></script>
     <script src="js/api.js?v=20261227v2"></script>
-    <script src="js/douban.js?v=20261227v3"></script>
+    <script src="js/douban.js?v=20261227v4"></script>
     <script src="js/password.js?v=20261226v3"></script>
     <script src="js/search.js?v=20261226v3"></script>
     <script src="js/cloud-sync.js?v=20261226v4"></script>
     <script src="js/favorites.js?v=20261226v3"></script>
-    <script src="js/app.js?v=20261227v4"></script>
+    <script src="js/app.js?v=20261227v5"></script>
 
     <!-- PWA 注册 -->
     <script src="js/pwa-register.js?v=20261226v3"></script>

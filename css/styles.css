@@ -1143,3 +1143,142 @@ body {
 .sync-highlight-ring {
     box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.65), 0 0 16px rgba(34, 211, 238, 0.25);
 }
+
+/* 多维筛选面板（电影/电视剧/综艺/动漫/纪录片） */
+.filter-panel-box {
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 14px;
+    padding: 10px 14px;
+    margin-bottom: 14px;
+}
+
+.filter-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.filter-row:last-child {
+    border-bottom: none;
+}
+
+.filter-row-label {
+    color: #94a3b8;
+    font-size: 12px;
+    width: 42px;
+    flex-shrink: 0;
+}
+
+.filter-pill {
+    background: rgba(255, 255, 255, 0.06);
+    color: #cbd5e1;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 9999px;
+    padding: 4px 12px;
+    font-size: 12px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    flex-shrink: 0;
+}
+
+.filter-pill:hover {
+    background: rgba(236, 72, 153, 0.2);
+    color: #ffffff;
+    border-color: rgba(236, 72, 153, 0.45);
+}
+
+.filter-pill.is-active {
+    background: #db2777;
+    color: #ffffff;
+    border-color: #f472b6;
+    font-weight: 600;
+}
+
+.channel-switch-bar {
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 9999px;
+    padding: 3px;
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 2px;
+}
+
+.channel-tab {
+    padding: 5px 12px;
+    border-radius: 9999px;
+    font-size: 13px;
+    color: #cbd5e1;
+    background: transparent;
+    border: none;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    white-space: nowrap;
+}
+
+.channel-tab:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.channel-tab.is-active {
+    background: #db2777;
+    color: #ffffff;
+    font-weight: 600;
+}
+
+.douban-more-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.douban-load-more-btn {
+    background: rgba(219, 39, 119, 0.18);
+    color: #f9a8d4;
+    border: 1px solid rgba(244, 114, 182, 0.45);
+    border-radius: 9999px;
+    padding: 7px 20px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.douban-load-more-btn:hover:not(:disabled) {
+    background: #db2777;
+    color: #ffffff;
+    border-color: #f472b6;
+}
+
+.douban-load-more-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.thin-x-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+
+.thin-x-scroll::-webkit-scrollbar {
+    height: 4px;
+}
+
+.thin-x-scroll::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+.thin-x-scroll::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.3);
+    border-radius: 9999px;
+}

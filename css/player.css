@@ -410,3 +410,33 @@ input:checked + .slider:before {
     max-width: calc(60vh * 4 / 3) !important;
     margin: 0 auto !important;
 }
+
+/* 清晰度选择框 */
+.player-quality-select {
+    background: #222;
+    color: #f8fafc;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 4px 8px;
+    font-size: 12px;
+    outline: none;
+    cursor: pointer;
+}
+
+.player-quality-select:hover,
+.player-quality-select:focus {
+    border-color: #22d3ee;
+}
+
+/* 画面增强滤镜模式 */
+#player.video-enhance-sharpen video {
+    filter: url(#videoSharpenFilter) contrast(1.07) saturate(1.08) brightness(1.02);
+}
+
+#player.video-enhance-vivid video {
+    filter: contrast(1.12) saturate(1.22) brightness(1.03);
+}
+
+#player.video-enhance-soft video {
+    filter: contrast(0.96) saturate(0.92) sepia(0.08) brightness(0.96);
+}

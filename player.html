@@ -13,14 +13,22 @@
 
     <link rel="stylesheet" href="css/tailwind.min.css?v=20261226v3">
     <script src="js/version-check.js?v=20261226v3" defer></script>
-    <link rel="stylesheet" href="css/styles.css?v=20261226v4">
-    <link rel="stylesheet" href="css/player.css?v=20261226v3">
+    <link rel="stylesheet" href="css/styles.css?v=20261227v1">
+    <link rel="stylesheet" href="css/player.css?v=20261227v1">
     
     <meta http-equiv="Cache-Control" content="no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
 </head>
 <body>
+    <!-- 隐藏 SVG 锐化滤镜（用于播放器画质增强） -->
+    <svg width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden;" aria-hidden="true">
+        <defs>
+            <filter id="videoSharpenFilter">
+                <feConvolveMatrix order="3" preserveAlpha="true" kernelMatrix="0 -0.35 0 -0.35 2.4 -0.35 0 -0.35 0"/>
+            </filter>
+        </defs>
+    </svg>
     <header class="player-header-fixed p-4 flex items-center border-b border-[#333] gap-2">
         <div class="flex items-center min-w-0">
             <button id="homeButton" type="button" class="flex items-center min-w-0 cursor-pointer home-button">
@@ -151,6 +159,17 @@
                         比例: 默认
                     </button>
 
+                    <!-- 清晰度/画质偏好选择 -->
+                    <select id="qualitySelect" onchange="onQualitySelectChange(this.value)" title="选择清晰度/画质偏好（多码率源支持切换；单码率源自动显示实际分辨率）" class="player-quality-select flex-shrink-0">
+                        <option value="highest">画质: 最高优先</option>
+                        <option value="auto">画质: 自动</option>
+                    </select>
+
+                    <!-- 画面增强滤镜按钮 -->
+                    <button id="enhanceModeBtn" onclick="cycleEnhanceMode()" title="切换画面增强滤镜（锐化/鲜艳/护眼）" class="px-3 py-1 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors flex items-center gap-1 text-xs sm:text-sm flex-shrink-0">
+                        增强: 标准
+                    </button>
+
                     <!-- 倒序排列按钮 -->
                     <button onclick="toggleEpisodeOrder()" class="px-3 py-1 bg-[#222] hover:bg-[#333] border border-[#333] rounded-lg transition-colors flex items-center space-x-1 flex-shrink-0">
                         <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" id="orderIcon" viewBox="0 0 20 20" fill="currentColor">
@@ -270,7 +289,7 @@
     <script src="js/search.js?v=20261226v3"></script>
     <script src="js/cloud-sync.js?v=20261226v4"></script>
     <script src="js/favorites.js?v=20261226v3"></script>
-    <script src="js/player.js?v=20261227v2"></script>
+    <script src="js/player.js?v=20261227v3"></script>
 
     <script>
         // 创建全局环境变量对象

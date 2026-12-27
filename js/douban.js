@@ -51,9 +51,226 @@ function saveUserTags() {
 }
 
 let doubanMovieTvCurrentSwitch = 'movie';
+let doubanChannel = 'movie'; // 'movie' | 'tv' | 'variety' | 'anime' | 'doc'
 let doubanCurrentTag = '热门';
+let doubanFilterGenre = '';
+let doubanFilterCountry = '';
+let doubanFilterYear = '';
+let doubanFilterSort = 'U';
 let doubanPageStart = 0;
-const doubanPageSize = 16; // 一次显示的项目数量
+const doubanPageSize = 16; // 默认快捷推荐条数
+let doubanLoadedItems = [];
+let doubanLoadedIds = new Set();
+let doubanHasMore = true;
+let doubanIsLoading = false;
+
+const CHANNEL_TAG_MAP = {
+    movie: '电影',
+    tv: '电视剧',
+    variety: '综艺',
+    anime: '动漫',
+    doc: '纪录片'
+};
+
+const GENRE_OPTIONS = [
+    '', '科幻', '动作', '喜剧', '爱情', '悬疑', '恐怖', '剧情',
+    '犯罪', '奇幻', '冒险', '惊悚', '战争', '动画', '纪录片'
+];
+
+const COUNTRY_OPTIONS = [
+    '', '中国大陆', '美国', '中国香港', '中国台湾',
+    '日本', '韩国', '英国', '法国', '印度'
+];
+
+const YEAR_OPTIONS = [
+    { label: '全部', value: '' },
+    { label: '2026', value: '2026,2026' },
+    { label: '2025', value: '2025,2025' },
+    { label: '2024', value: '2024,2024' },
+    { label: '2023', value: '2023,2023' },
+    { label: '2022', value: '2022,2022' },
+    { label: '2020-2021', value: '2020,2021' },
+    { label: '2010年代', value: '2010,2019' },
+    { label: '更早', value: '1900,2009' }
+];
+
+const SORT_OPTIONS = [
+    { label: '近期热门', value: 'U' },
+    { label: '评分最高', value: 'S' },
+    { label: '最新上映', value: 'R' },
+    { label: '标记最多', value: 'T' }
+];
+
+function isMultiFilterActive() {
+    return (doubanChannel !== 'movie' && doubanChannel !== 'tv') ||
+        Boolean(doubanFilterGenre) ||
+        Boolean(doubanFilterCountry) ||
+        Boolean(doubanFilterYear) ||
+        doubanFilterSort !== 'U';
+}
+
+function buildDoubanMultiFilterUrl({ channel, genre, country, yearRange, sort, pageStart }) {
+    const channelTag = CHANNEL_TAG_MAP[channel] || '电影';
+    let url = `https://movie.douban.com/j/new_search_subjects?sort=${encodeURIComponent(sort || 'U')}&range=0,10&tags=${encodeURIComponent(channelTag)}&start=${Math.max(0, pageStart || 0)}`;
+    if (genre) url += `&genres=${encodeURIComponent(genre)}`;
+    if (country) url += `&countries=${encodeURIComponent(country)}`;
+    if (yearRange) url += `&year_range=${encodeURIComponent(yearRange)}`;
+    return url;
+}
+
+function updateChannelTabsUI() {
+    const bar = document.getElementById('doubanChannelBar');
+    if (!bar) return;
+    bar.querySelectorAll('[data-channel]').forEach(btn => {
+        btn.classList.toggle('is-active', btn.dataset.channel === doubanChannel);
+    });
+}
+
+function renderFilterPanel() {
+    const genreRow = document.getElementById('doubanGenreRow');
+    const countryRow = document.getElementById('doubanCountryRow');
+    const yearRow = document.getElementById('doubanYearRow');
+    const sortRow = document.getElementById('doubanSortRow');
+    const resetBtn = document.getElementById('doubanFilterResetBtn');
+
+    if (genreRow) {
+        genreRow.innerHTML = GENRE_OPTIONS.map(g => `
+            <button type="button" data-genre="${escapeDoubanHtml(g)}" class="filter-pill ${doubanFilterGenre === g ? 'is-active' : ''}">${g ? escapeDoubanHtml(g) : '全部'}</button>
+        `).join('');
+        genreRow.querySelectorAll('[data-genre]').forEach(btn => {
+            btn.onclick = () => {
+                doubanFilterGenre = btn.dataset.genre || '';
+                doubanPageStart = 0;
+                renderFilterPanel();
+                renderRecommend(doubanCurrentTag, doubanPageSize, 0, false);
+            };
+        });
+    }
+
+    if (countryRow) {
+        countryRow.innerHTML = COUNTRY_OPTIONS.map(c => `
+            <button type="button" data-country="${escapeDoubanHtml(c)}" class="filter-pill ${doubanFilterCountry === c ? 'is-active' : ''}">${c ? escapeDoubanHtml(c) : '全部'}</button>
+        `).join('');
+        countryRow.querySelectorAll('[data-country]').forEach(btn => {
+            btn.onclick = () => {
+                doubanFilterCountry = btn.dataset.country || '';
+                doubanPageStart = 0;
+                renderFilterPanel();
+                renderRecommend(doubanCurrentTag, doubanPageSize, 0, false);
+            };
+        });
+    }
+
+    if (yearRow) {
+        yearRow.innerHTML = YEAR_OPTIONS.map(y => `
+            <button type="button" data-year="${escapeDoubanHtml(y.value)}" class="filter-pill ${doubanFilterYear === y.value ? 'is-active' : ''}">${escapeDoubanHtml(y.label)}</button>
+        `).join('');
+        yearRow.querySelectorAll('[data-year]').forEach(btn => {
+            btn.onclick = () => {
+                doubanFilterYear = btn.dataset.year || '';
+                doubanPageStart = 0;
+                renderFilterPanel();
+                renderRecommend(doubanCurrentTag, doubanPageSize, 0, false);
+            };
+        });
+    }
+
+    if (sortRow) {
+        sortRow.innerHTML = SORT_OPTIONS.map(s => `
+            <button type="button" data-sort="${escapeDoubanHtml(s.value)}" class="filter-pill ${doubanFilterSort === s.value ? 'is-active' : ''}">${escapeDoubanHtml(s.label)}</button>
+        `).join('');
+        sortRow.querySelectorAll('[data-sort]').forEach(btn => {
+            btn.onclick = () => {
+                doubanFilterSort = btn.dataset.sort || 'U';
+                doubanPageStart = 0;
+                renderFilterPanel();
+                renderRecommend(doubanCurrentTag, doubanPageSize, 0, false);
+            };
+        });
+    }
+
+    if (resetBtn) {
+        const hasFilter = Boolean(doubanFilterGenre || doubanFilterCountry || doubanFilterYear || doubanFilterSort !== 'U');
+        resetBtn.classList.toggle('hidden', !hasFilter);
+    }
+}
+
+function updateLoadMoreUI() {
+    const summaryEl = document.getElementById('doubanLoadSummary');
+    const moreBtn = document.getElementById('doubanLoadMoreBtn');
+    const parts = [CHANNEL_TAG_MAP[doubanChannel] || '电影'];
+    if (doubanFilterGenre) parts.push(doubanFilterGenre);
+    if (doubanFilterCountry) parts.push(doubanFilterCountry);
+    if (doubanFilterYear) {
+        const matched = YEAR_OPTIONS.find(y => y.value === doubanFilterYear);
+        parts.push(matched ? matched.label : doubanFilterYear);
+    }
+    if (!isMultiFilterActive() && doubanCurrentTag && doubanCurrentTag !== '热门') {
+        parts.push(doubanCurrentTag);
+    }
+    const sortObj = SORT_OPTIONS.find(s => s.value === doubanFilterSort);
+    if (sortObj && doubanFilterSort !== 'U') parts.push(sortObj.label);
+
+    if (summaryEl) {
+        summaryEl.textContent = `当前：${parts.join(' · ')} · 已加载 ${doubanLoadedItems.length} 部`;
+    }
+    if (moreBtn) {
+        if (doubanIsLoading) {
+            moreBtn.disabled = true;
+            moreBtn.textContent = '加载中...';
+        } else if (!doubanHasMore) {
+            moreBtn.disabled = true;
+            moreBtn.textContent = '已加载全部';
+        } else {
+            moreBtn.disabled = false;
+            moreBtn.textContent = '查看更多 / 加载更多 ↓';
+        }
+    }
+}
+
+function setupFilterControls() {
+    const toggleBtn = document.getElementById('doubanFilterToggleBtn');
+    const panel = document.getElementById('doubanFilterPanel');
+    const resetBtn = document.getElementById('doubanFilterResetBtn');
+    const loadMoreBtn = document.getElementById('doubanLoadMoreBtn');
+    const scrollTopBtn = document.getElementById('doubanScrollTopBtn');
+
+    if (toggleBtn && panel) {
+        toggleBtn.onclick = () => {
+            const isHidden = panel.classList.toggle('hidden');
+            toggleBtn.textContent = isHidden ? '筛选 ▸' : '筛选 ▾';
+        };
+    }
+
+    if (resetBtn) {
+        resetBtn.onclick = () => {
+            doubanFilterGenre = '';
+            doubanFilterCountry = '';
+            doubanFilterYear = '';
+            doubanFilterSort = 'U';
+            doubanCurrentTag = '热门';
+            doubanPageStart = 0;
+            renderFilterPanel();
+            renderDoubanTags();
+            renderRecommend(doubanCurrentTag, doubanPageSize, 0, false);
+        };
+    }
+
+    if (loadMoreBtn) {
+        loadMoreBtn.onclick = () => {
+            if (doubanIsLoading || !doubanHasMore) return;
+            renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart, true);
+        };
+    }
+
+    if (scrollTopBtn) {
+        scrollTopBtn.onclick = () => {
+            const area = document.getElementById('doubanArea');
+            if (area) area.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            else window.scrollTo({ top: 0, behavior: 'smooth' });
+        };
+    }
+}
 
 // 初始化豆瓣功能
 function initDouban() {
@@ -99,8 +316,11 @@ function initDouban() {
     // 加载用户标签
     loadUserTags();
 
-    // 渲染电影/电视剧切换
+    // 渲染多维筛选面板与频道切换
+    renderFilterPanel();
+    setupFilterControls();
     renderDoubanMovieTvSwitch();
+    updateChannelTabsUI();
     
     // 渲染豆瓣标签
     renderDoubanTags();
@@ -110,7 +330,7 @@ function initDouban() {
     
     // 初始加载热门内容
     if (localStorage.getItem('doubanEnabled') === 'true') {
-        renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
+        renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart, false);
     }
 }
 
@@ -259,10 +479,41 @@ function updateQuickCategoryActiveState(type, tag) {
 }
 
 function jumpToDoubanCategory(type, tag) {
-    if (type !== 'movie' && type !== 'tv') return;
-    doubanMovieTvCurrentSwitch = type;
-    doubanCurrentTag = tag || '热门';
+    if (!CHANNEL_TAG_MAP[type]) return;
+    doubanChannel = type;
+    doubanMovieTvCurrentSwitch = (type === 'movie' || type === 'doc') ? 'movie' : 'tv';
+    doubanFilterCountry = '';
+    doubanFilterYear = '';
+    doubanFilterSort = 'U';
     doubanPageStart = 0;
+
+    if (tag === '豆瓣高分') {
+        doubanFilterGenre = '';
+        doubanFilterSort = 'S';
+        doubanCurrentTag = '豆瓣高分';
+    } else if (tag === '综艺') {
+        doubanChannel = 'variety';
+        doubanMovieTvCurrentSwitch = 'tv';
+        doubanFilterGenre = '';
+        doubanCurrentTag = '热门';
+    } else if (tag === '日本动画') {
+        doubanChannel = 'anime';
+        doubanMovieTvCurrentSwitch = 'tv';
+        doubanFilterGenre = '';
+        doubanFilterCountry = '日本';
+        doubanCurrentTag = '热门';
+    } else if (tag === '纪录片') {
+        doubanChannel = 'doc';
+        doubanMovieTvCurrentSwitch = 'movie';
+        doubanFilterGenre = '';
+        doubanCurrentTag = '热门';
+    } else if (tag && DOUBAN_MOVIE_GENRE_TAGS.has(tag)) {
+        doubanFilterGenre = tag;
+        doubanCurrentTag = tag;
+    } else {
+        doubanFilterGenre = '';
+        doubanCurrentTag = tag || '热门';
+    }
 
     const area = document.getElementById('doubanArea');
     if (localStorage.getItem('doubanEnabled') !== 'true') {
@@ -277,25 +528,11 @@ function jumpToDoubanCategory(type, tag) {
         }
     }
 
-    const movieToggle = document.getElementById('douban-movie-toggle');
-    const tvToggle = document.getElementById('douban-tv-toggle');
-    if (movieToggle && tvToggle) {
-        if (type === 'movie') {
-            movieToggle.classList.add('bg-pink-600', 'text-white');
-            movieToggle.classList.remove('text-gray-300');
-            tvToggle.classList.remove('bg-pink-600', 'text-white');
-            tvToggle.classList.add('text-gray-300');
-        } else {
-            tvToggle.classList.add('bg-pink-600', 'text-white');
-            tvToggle.classList.remove('text-gray-300');
-            movieToggle.classList.remove('bg-pink-600', 'text-white');
-            movieToggle.classList.add('text-gray-300');
-        }
-    }
-
-    updateQuickCategoryActiveState(type, doubanCurrentTag);
+    updateChannelTabsUI();
+    renderFilterPanel();
+    updateQuickCategoryActiveState(type, tag || '热门');
     renderDoubanTags();
-    renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
+    renderRecommend(doubanCurrentTag, doubanPageSize, 0, false);
     if (area) {
         area.classList.remove('hidden');
         area.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -421,63 +658,31 @@ async function fillAndSearchWithDouban(title) {
     }
 }
 
-// 渲染电影/电视剧切换器
+// 渲染 5 频道切换器（电影 / 电视剧 / 综艺 / 动漫 / 纪录片）
 function renderDoubanMovieTvSwitch() {
-    // 获取切换按钮元素
-    const movieToggle = document.getElementById('douban-movie-toggle');
-    const tvToggle = document.getElementById('douban-tv-toggle');
+    const bar = document.getElementById('doubanChannelBar');
+    if (!bar) return;
 
-    if (!movieToggle ||!tvToggle) return;
+    bar.querySelectorAll('[data-channel]').forEach(btn => {
+        btn.addEventListener('click', function () {
+            const nextChannel = btn.dataset.channel;
+            if (!nextChannel || nextChannel === doubanChannel) return;
 
-    movieToggle.addEventListener('click', function() {
-        if (doubanMovieTvCurrentSwitch !== 'movie') {
-            // 更新按钮样式
-            movieToggle.classList.add('bg-pink-600', 'text-white');
-            movieToggle.classList.remove('text-gray-300');
-            
-            tvToggle.classList.remove('bg-pink-600', 'text-white');
-            tvToggle.classList.add('text-gray-300');
-            
-            doubanMovieTvCurrentSwitch = 'movie';
+            doubanChannel = nextChannel;
+            doubanMovieTvCurrentSwitch = (nextChannel === 'movie' || nextChannel === 'doc') ? 'movie' : 'tv';
             doubanCurrentTag = '热门';
+            doubanFilterGenre = '';
+            doubanPageStart = 0;
 
-            // 重新加载豆瓣内容
-            renderDoubanTags(movieTags);
-
-            // 换一批按钮事件监听
+            updateChannelTabsUI();
+            renderFilterPanel();
+            renderDoubanTags();
             setupDoubanRefreshBtn();
-            
-            // 初始加载热门内容
-            if (localStorage.getItem('doubanEnabled') === 'true') {
-                renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
-            }
-        }
-    });
-    
-    // 电视剧按钮点击事件
-    tvToggle.addEventListener('click', function() {
-        if (doubanMovieTvCurrentSwitch !== 'tv') {
-            // 更新按钮样式
-            tvToggle.classList.add('bg-pink-600', 'text-white');
-            tvToggle.classList.remove('text-gray-300');
-            
-            movieToggle.classList.remove('bg-pink-600', 'text-white');
-            movieToggle.classList.add('text-gray-300');
-            
-            doubanMovieTvCurrentSwitch = 'tv';
-            doubanCurrentTag = '热门';
 
-            // 重新加载豆瓣内容
-            renderDoubanTags(tvTags);
-
-            // 换一批按钮事件监听
-            setupDoubanRefreshBtn();
-            
-            // 初始加载热门内容
             if (localStorage.getItem('doubanEnabled') === 'true') {
-                renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
+                renderRecommend(doubanCurrentTag, doubanPageSize, 0, false);
             }
-        }
+        });
     });
 }
 
@@ -519,10 +724,15 @@ function renderDoubanTags(tags) {
         btn.textContent = tag;
         
         btn.onclick = function() {
-            if (doubanCurrentTag !== tag) {
+            if (doubanCurrentTag !== tag || isMultiFilterActive()) {
                 doubanCurrentTag = tag;
+                doubanFilterGenre = DOUBAN_MOVIE_GENRE_TAGS.has(tag) ? tag : '';
+                doubanFilterCountry = '';
+                doubanFilterYear = '';
+                doubanFilterSort = (tag === '豆瓣高分') ? 'S' : 'U';
                 doubanPageStart = 0;
-                renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
+                renderFilterPanel();
+                renderRecommend(doubanCurrentTag, doubanPageSize, 0, false);
                 renderDoubanTags();
             }
         };
@@ -533,17 +743,16 @@ function renderDoubanTags(tags) {
 
 // 设置换一批按钮事件
 function setupDoubanRefreshBtn() {
-    // 修复ID，使用正确的ID douban-refresh 而不是 douban-refresh-btn
     const btn = document.getElementById('douban-refresh');
     if (!btn) return;
-    
-    btn.onclick = function() {
-        doubanPageStart += doubanPageSize;
-        if (doubanPageStart > 9 * doubanPageSize) {
+
+    btn.onclick = function () {
+        if (!doubanHasMore) {
+            doubanPageStart = 0;
+        } else if (doubanPageStart > 200) {
             doubanPageStart = 0;
         }
-        
-        renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
+        renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart, false);
     };
 }
 
@@ -572,13 +781,25 @@ function fetchDoubanTags() {
         });
 }
 
-async function fetchDoubanNewSearchSubjects(type, tag, pageLimit, pageStart) {
-    const typeTag = type === 'tv' ? '电视剧' : '电影';
-    const url = `https://movie.douban.com/j/new_search_subjects?sort=U&range=0,10&tags=${encodeURIComponent(typeTag)}&genres=${encodeURIComponent(tag)}&start=${pageStart}`;
+async function fetchDoubanNewSearchSubjects(optsOrType, tag, pageLimit, pageStart) {
+    let url;
+    if (optsOrType && typeof optsOrType === 'object') {
+        url = buildDoubanMultiFilterUrl(optsOrType);
+    } else {
+        url = buildDoubanMultiFilterUrl({
+            channel: optsOrType === 'tv' ? 'tv' : 'movie',
+            genre: tag || '',
+            country: '',
+            yearRange: '',
+            sort: 'U',
+            pageStart: pageStart || 0
+        });
+    }
     const raw = await fetchDoubanData(url);
     const list = Array.isArray(raw?.data) ? raw.data : [];
     return {
-        subjects: list.slice(0, pageLimit).map(item => ({
+        rawCount: list.length,
+        subjects: list.map(item => ({
             id: item.id,
             title: item.title || '',
             rate: item.rate || '',
@@ -588,49 +809,102 @@ async function fetchDoubanNewSearchSubjects(type, tag, pageLimit, pageStart) {
     };
 }
 
-// 渲染热门推荐内容
-async function renderRecommend(tag, pageLimit, pageStart) {
+// 渲染热门推荐与多维筛选内容（支持 replace 与 append 加载更多）
+async function renderRecommend(tag, pageLimit, pageStart, append = false) {
     const container = document.getElementById("douban-results");
     if (!container) return;
 
-    updateQuickCategoryActiveState(doubanMovieTvCurrentSwitch, tag);
+    if (doubanIsLoading) return;
+    doubanIsLoading = true;
 
-    const loadingOverlayHTML = `
-        <div class="absolute inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-10">
-            <div class="flex items-center justify-center">
-                <div class="w-6 h-6 border-2 border-pink-500 border-t-transparent rounded-full animate-spin inline-block"></div>
-                <span class="text-pink-500 ml-4">加载中...</span>
+    if (!append) {
+        doubanLoadedItems = [];
+        doubanLoadedIds = new Set();
+        doubanHasMore = true;
+    }
+
+    updateQuickCategoryActiveState(doubanChannel === 'variety' ? 'tv' : (doubanChannel === 'doc' ? 'tv' : doubanMovieTvCurrentSwitch), tag);
+    updateLoadMoreUI();
+
+    if (!append) {
+        const loadingOverlayHTML = `
+            <div class="absolute inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center z-10">
+                <div class="flex items-center justify-center">
+                    <div class="w-6 h-6 border-2 border-pink-500 border-t-transparent rounded-full animate-spin inline-block"></div>
+                    <span class="text-pink-500 ml-4">加载中...</span>
+                </div>
             </div>
-        </div>
-    `;
+        `;
+        container.classList.add("relative");
+        container.insertAdjacentHTML('beforeend', loadingOverlayHTML);
+    }
 
-    container.classList.add("relative");
-    container.insertAdjacentHTML('beforeend', loadingOverlayHTML);
-
-    const target = `https://movie.douban.com/j/search_subjects?type=${doubanMovieTvCurrentSwitch}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`;
+    const useMultiFilter = isMultiFilterActive() || (doubanChannel === 'movie' && DOUBAN_MOVIE_GENRE_TAGS.has(tag));
 
     try {
         let data;
-        if (doubanMovieTvCurrentSwitch === 'movie' && DOUBAN_MOVIE_GENRE_TAGS.has(tag)) {
-            data = await fetchDoubanNewSearchSubjects('movie', tag, pageLimit, pageStart);
+        let fetchedRawCount = 0;
+
+        if (useMultiFilter) {
+            data = await fetchDoubanNewSearchSubjects({
+                channel: doubanChannel,
+                genre: doubanFilterGenre || (DOUBAN_MOVIE_GENRE_TAGS.has(tag) ? tag : ''),
+                country: doubanFilterCountry,
+                yearRange: doubanFilterYear,
+                sort: doubanFilterSort,
+                pageStart: pageStart || 0
+            });
+            fetchedRawCount = data.rawCount || 0;
         } else {
+            const target = `https://movie.douban.com/j/search_subjects?type=${doubanMovieTvCurrentSwitch}&tag=${encodeURIComponent(tag)}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart || 0}`;
             data = await fetchDoubanData(target);
-            if (!data || !Array.isArray(data.subjects) || data.subjects.length === 0) {
-                data = await fetchDoubanNewSearchSubjects(doubanMovieTvCurrentSwitch, tag, pageLimit, pageStart);
+            fetchedRawCount = Array.isArray(data?.subjects) ? data.subjects.length : 0;
+            if (fetchedRawCount === 0 && !append) {
+                data = await fetchDoubanNewSearchSubjects({
+                    channel: doubanChannel,
+                    genre: tag || '',
+                    country: '',
+                    yearRange: '',
+                    sort: 'U',
+                    pageStart: pageStart || 0
+                });
+                fetchedRawCount = data.rawCount || 0;
             }
         }
-        renderDoubanCards(data, container);
-        if (pageStart === 0 && Array.isArray(data?.subjects) && data.subjects.length > 0 && heroSlides.length === 0) {
-            renderHeroBanner(data.subjects);
+
+        const incoming = Array.isArray(data?.subjects) ? data.subjects : [];
+        const freshItems = [];
+        for (const item of incoming) {
+            const idKey = String(item?.id || item?.url || item?.title || '');
+            if (!idKey || doubanLoadedIds.has(idKey)) continue;
+            doubanLoadedIds.add(idKey);
+            doubanLoadedItems.push(item);
+            freshItems.push(item);
+        }
+
+        doubanPageStart = (pageStart || 0) + fetchedRawCount;
+        doubanHasMore = fetchedRawCount > 0;
+
+        renderDoubanCards({ subjects: append ? freshItems : doubanLoadedItems }, container, append);
+
+        if (!append && (pageStart || 0) === 0 && doubanLoadedItems.length > 0 && heroSlides.length === 0) {
+            renderHeroBanner(doubanLoadedItems);
         }
     } catch (error) {
         console.error("获取豆瓣数据失败：", error);
-        container.innerHTML = `
-            <div class="col-span-full text-center py-8">
-                <div class="text-red-400">❌ 获取豆瓣数据失败，请稍后重试</div>
-                <div class="text-gray-500 text-sm mt-2">提示：使用VPN可能有助于解决此问题</div>
-            </div>
-        `;
+        if (!append) {
+            container.innerHTML = `
+                <div class="col-span-full text-center py-8">
+                    <div class="text-red-400">❌ 获取豆瓣数据失败，请稍后重试</div>
+                    <div class="text-gray-500 text-sm mt-2">提示：使用VPN可能有助于解决此问题</div>
+                </div>
+            `;
+        } else if (typeof showToast === 'function') {
+            showToast('加载更多失败，请稍后重试', 'error');
+        }
+    } finally {
+        doubanIsLoading = false;
+        updateLoadMoreUI();
     }
 }
 
@@ -668,71 +942,77 @@ async function fetchDoubanData(url) {
     }
 }
 
-// 抽取渲染豆瓣卡片的逻辑到单独函数
-function renderDoubanCards(data, container) {
+// 抽取渲染豆瓣卡片的逻辑到单独函数（支持 append 追加模式）
+function renderDoubanCards(data, container, append = false) {
     // 创建文档片段以提高性能
     const fragment = document.createDocumentFragment();
     
     // 如果没有数据
     if (!data.subjects || data.subjects.length === 0) {
-        const emptyEl = document.createElement("div");
-        emptyEl.className = "col-span-full text-center py-8";
-        emptyEl.innerHTML = `
-            <div class="text-pink-500">❌ 暂无数据，请尝试其他分类或刷新</div>
-        `;
-        fragment.appendChild(emptyEl);
-    } else {
-        // 循环创建每个影视卡片
-        data.subjects.forEach(item => {
-            const card = document.createElement("div");
-            card.className = "bg-[#111] hover:bg-[#222] transition-all duration-300 rounded-lg overflow-hidden flex flex-col transform hover:scale-105 shadow-md hover:shadow-lg";
-            
-            // 生成卡片内容，确保安全显示（防止XSS）
-            const safeTitle = item.title
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;');
-            
-            const safeRate = (item.rate || "暂无")
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;');
-            
-            // 直接通过内部代理加载豆瓣封面（服务端已对 img*.doubanio.com 免鉴权放行并启用边缘缓存）
-            const originalCoverUrl = item.cover || '';
-            const proxiedCoverUrl = originalCoverUrl ? (PROXY_URL + encodeURIComponent(originalCoverUrl)) : 'image/nomedia.png';
-            
-            // 为不同设备优化卡片布局
-            card.innerHTML = `
-                <div class="relative w-full aspect-[2/3] overflow-hidden cursor-pointer" onclick="fillAndSearchWithDouban('${safeTitle}')">
-                    <img src="${proxiedCoverUrl}" alt="${safeTitle}" 
-                        class="w-full h-full object-cover transition-transform duration-500 hover:scale-110"
-                        onerror="this.onerror=null; this.src='image/nomedia.png'; this.classList.add('object-contain');"
-                        loading="lazy">
-                    <div class="absolute inset-0 bg-gradient-to-t from-black to-transparent opacity-60"></div>
-                    <div class="absolute bottom-2 left-2 bg-black/70 text-white text-xs px-2 py-1 rounded-sm">
-                        <span class="text-yellow-400">★</span> ${safeRate}
-                    </div>
-                    <div class="absolute bottom-2 right-2 bg-black/70 text-white text-xs px-2 py-1 rounded-sm hover:bg-[#333] transition-colors">
-                        <a href="${item.url}" target="_blank" rel="noopener noreferrer" title="在豆瓣查看" onclick="event.stopPropagation();">
-                            🔗
-                        </a>
-                    </div>
-                </div>
-                <div class="p-2 text-center bg-[#111]">
-                    <button onclick="fillAndSearchWithDouban('${safeTitle}')" 
-                            class="text-sm font-medium text-white truncate w-full hover:text-pink-400 transition"
-                            title="${safeTitle}">
-                        ${safeTitle}
-                    </button>
-                </div>
+        if (!append) {
+            const emptyEl = document.createElement("div");
+            emptyEl.className = "col-span-full text-center py-8";
+            emptyEl.innerHTML = `
+                <div class="text-pink-500">❌ 暂无数据，请尝试调整筛选条件或刷新</div>
             `;
-            
-            fragment.appendChild(card);
-        });
+            fragment.appendChild(emptyEl);
+            container.innerHTML = "";
+            container.appendChild(fragment);
+        }
+        return;
     }
+
+    // 循环创建每个影视卡片
+    data.subjects.forEach(item => {
+        const card = document.createElement("div");
+        card.className = "bg-[#111] hover:bg-[#222] transition-all duration-300 rounded-lg overflow-hidden flex flex-col transform hover:scale-105 shadow-md hover:shadow-lg";
+        
+        // 生成卡片内容，确保安全显示（防止XSS）
+        const safeTitle = String(item.title || '')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+        
+        const safeRate = String(item.rate || "暂无")
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+        
+        // 直接通过内部代理加载豆瓣封面（服务端已对 img*.doubanio.com 免鉴权放行并启用边缘缓存）
+        const originalCoverUrl = item.cover || '';
+        const proxiedCoverUrl = originalCoverUrl ? (PROXY_URL + encodeURIComponent(originalCoverUrl)) : 'image/nomedia.png';
+        
+        // 为不同设备优化卡片布局
+        card.innerHTML = `
+            <div class="relative w-full aspect-[2/3] overflow-hidden cursor-pointer" onclick="fillAndSearchWithDouban('${safeTitle}')">
+                <img src="${proxiedCoverUrl}" alt="${safeTitle}" 
+                    class="w-full h-full object-cover transition-transform duration-500 hover:scale-110"
+                    onerror="this.onerror=null; this.src='image/nomedia.png'; this.classList.add('object-contain');"
+                    loading="lazy">
+                <div class="absolute inset-0 bg-gradient-to-t from-black to-transparent opacity-60"></div>
+                <div class="absolute bottom-2 left-2 bg-black/70 text-white text-xs px-2 py-1 rounded-sm">
+                    <span class="text-yellow-400">★</span> ${safeRate}
+                </div>
+                <div class="absolute bottom-2 right-2 bg-black/70 text-white text-xs px-2 py-1 rounded-sm hover:bg-[#333] transition-colors">
+                    <a href="${item.url}" target="_blank" rel="noopener noreferrer" title="在豆瓣查看" onclick="event.stopPropagation();">
+                        🔗
+                    </a>
+                </div>
+            </div>
+            <div class="p-2 text-center bg-[#111]">
+                <button onclick="fillAndSearchWithDouban('${safeTitle}')" 
+                        class="text-sm font-medium text-white truncate w-full hover:text-pink-400 transition"
+                        title="${safeTitle}">
+                    ${safeTitle}
+                </button>
+            </div>
+        `;
+        
+        fragment.appendChild(card);
+    });
     
-    // 清空并添加所有新元素
-    container.innerHTML = "";
+    if (!append) {
+        container.innerHTML = "";
+    }
     container.appendChild(fragment);
 }
 

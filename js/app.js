@@ -110,6 +110,26 @@ document.addEventListener('DOMContentLoaded', function () {
         adFilterToggle.checked = localStorage.getItem(PLAYER_CONFIG.adFilteringStorage) === 'true'; // 默认为false
     }
 
+    // 设置优先最高画质开关初始状态（默认开启）
+    const highQualityToggle = document.getElementById('highQualityToggle');
+    if (highQualityToggle) {
+        const isHighQuality = (localStorage.getItem('preferredQuality') || 'highest') === 'highest';
+        highQualityToggle.checked = isHighQuality;
+        const hqBg = highQualityToggle.nextElementSibling;
+        const hqDot = hqBg ? hqBg.nextElementSibling : null;
+        if (isHighQuality) {
+            if (hqBg) hqBg.classList.add('bg-pink-600');
+            if (hqDot) hqDot.classList.add('translate-x-6');
+        }
+        highQualityToggle.addEventListener('change', function (e) {
+            const checked = e.target.checked;
+            localStorage.setItem('preferredQuality', checked ? 'highest' : 'auto');
+            if (hqBg) hqBg.classList.toggle('bg-pink-600', checked);
+            if (hqDot) hqDot.classList.toggle('translate-x-6', checked);
+            showToast(checked ? '已设为优先最高画质' : '已设为自动画质', 'info');
+        });
+    }
+
     // 设置事件监听器
     setupEventListeners();
 
