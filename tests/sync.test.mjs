@@ -114,12 +114,22 @@ test('sync persists and merges userConfig across PC and new device without clobb
     assert.equal(d3.settings.userConfig.updatedAt, 5000);
     assert.equal(d3.settings.userConfig.customAPIs.length, 1);
 
-    // 4. Newer PC update (updatedAt=9000) overwrites config (e.g. removing custom API)
+    // 4. Explicit deletion via deletedCustomAPIs tombstone removes API and updates selectedAPIs/prefs
     const newerPost = await onRequest({
         request: makeReq('POST', key, {
             history: [],
             searchHistory: [],
-            settings: { userConfig: { updatedAt: 9000, customAPIs: [], selectedAPIs: ['bfzy'], prefs: { preferredQuality: 'auto' } } }
+            settings: {
+                userConfig: {
+                    updatedAt: 9000,
+                    customAPIs: [],
+                    deletedCustomAPIs: { 'https://adapter.example/t/tok/s/quark': 9000 },
+                    selectedAPIs: ['bfzy'],
+                    selectedUpdatedAt: 9000,
+                    prefs: { preferredQuality: 'auto' },
+                    prefsUpdatedAt: 9000
+                }
+            }
         }),
         env
     });
@@ -128,4 +138,258 @@ test('sync persists and merges userConfig across PC and new device without clobb
     assert.equal(d4.settings.userConfig.customAPIs.length, 0);
     assert.deepEqual(d4.settings.userConfig.selectedAPIs, ['bfzy']);
     assert.equal(d4.settings.userConfig.prefs.preferredQuality, 'auto');
+});
+
+test('sync recovers customAPIs when legacy v10 row had empty userConfig with newer timestamp', async () => {
+    const db = createMockD1();
+    const env = { PASSWORD: 'test-password', LIBRETV_DB: db };
+    const key = sha256('LibreTV-SyncKey-v2::legacy-v10-recover-1');
+
+    // Seed legacy v10 shape directly into D1 (matches real bug state)
+    const legacyPost = await onRequest({
+        request: makeReq('POST', key, {
+            history: [{ showIdentifier: 'show1', title: '隐瞒之事', sourceCode: 'custom_17', timestamp: 1798385387015 }],
+            searchHistory: [],
+            settings: {
+                skipSettings: {},
+                favorites: [],
+                deletedHistory: {},
+                userConfig: {
+                    updatedAt: 1798386728960,
+                    customAPIs: [],
+                    selectedAPIs: [],
+                    prefs: {
+                        yellowFilterEnabled: 'true',
+                        adFilteringEnabled: 'false',
+                        doubanEnabled: 'true'
+                    }
+                }
+            }
+        }),
+        env
+    });
+    assert.equal(legacyPost.status, 200);
+
+    // PC pushes pre-existing customAPIs with updatedAt: 0 (no per-item timestamps yet)
+    const pcPost = await onRequest({
+        request: makeReq('POST', key, {
+            history: [],
+            searchHistory: [],
+            settings: {
+                userConfig: {
+                    updatedAt: 0,
+                    customAPIs: [
+                        { name: '夸克网盘', url: 'https://adapter.example/t/tok/s/quark', detail: '', isAdult: false },
+                        { name: '我的源2', url: 'https://example.com/api.php/provide/vod/', detail: '', isAdult: false }
+                    ],
+                    selectedAPIs: ['custom_0', 'zy360'],
+                    selectedCustomUrls: ['https://adapter.example/t/tok/s/quark'],
+                    selectedUpdatedAt: 0,
+                    prefs: {}
+                }
+            }
+        }),
+        env
+    });
+    const merged = await pcPost.json();
+    assert.equal(merged.settings.userConfig.customAPIs.length, 2);
+    assert.equal(merged.settings.userConfig.customAPIs[0].name, '夸克网盘');
+    assert.deepEqual(merged.settings.userConfig.selectedAPIs.sort(), ['custom_0', 'zy360'].sort());
+    assert.equal(merged.settings.userConfig.prefs.yellowFilterEnabled, 'true');
+});
+
+test('sync preference toggle from empty device does not wipe customAPIs or selectedAPIs', async () => {
+    const db = createMockD1();
+    const env = { PASSWORD: 'test-password', LIBRETV_DB: db };
+    const key = sha256('LibreTV-SyncKey-v2::prefs-toggle-no-wipe-1');
+
+    await onRequest({
+        request: makeReq('POST', key, {
+            history: [],
+            searchHistory: [],
+            settings: {
+                userConfig: {
+                    updatedAt: 2000,
+                    customAPIs: [
+                        { name: '夸克网盘', url: 'https://adapter.example/t/tok/s/quark', detail: '', isAdult: false, updatedAt: 2000 }
+                    ],
+                    selectedAPIs: ['custom_0', 'ruyi'],
+                    selectedCustomUrls: ['https://adapter.example/t/tok/s/quark'],
+                    selectedUpdatedAt: 2000,
+                    prefs: { yellowFilterEnabled: 'true', preferredQuality: 'highest' },
+                    prefsUpdatedAt: 2000
+                }
+            }
+        }),
+        env
+    });
+
+    // Empty Device B toggles a pref with newer prefsUpdatedAt and empty customAPIs/selectedAPIs
+    const toggleRes = await onRequest({
+        request: makeReq('POST', key, {
+            history: [],
+            searchHistory: [],
+            settings: {
+                userConfig: {
+                    updatedAt: 99999,
+                    customAPIs: [],
+                    selectedAPIs: [],
+                    selectedUpdatedAt: 0,
+                    prefs: { preferredQuality: 'auto' },
+                    prefsUpdatedAt: 99999
+                }
+            }
+        }),
+        env
+    });
+    const data = await toggleRes.json();
+    assert.equal(data.settings.userConfig.customAPIs.length, 1);
+    assert.equal(data.settings.userConfig.customAPIs[0].name, '夸克网盘');
+    assert.deepEqual(data.settings.userConfig.selectedAPIs.sort(), ['custom_0', 'ruyi'].sort());
+    assert.equal(data.settings.userConfig.prefs.preferredQuality, 'auto');
+    assert.equal(data.settings.userConfig.prefs.yellowFilterEnabled, 'true');
+});
+
+test('sync union-merges customAPIs across two devices and remaps selectedCustomUrls', async () => {
+    const db = createMockD1();
+    const env = { PASSWORD: 'test-password', LIBRETV_DB: db };
+    const key = sha256('LibreTV-SyncKey-v2::union-merge-two-devices-1');
+
+    // Device A has Quark at index 0
+    await onRequest({
+        request: makeReq('POST', key, {
+            history: [],
+            searchHistory: [],
+            settings: {
+                userConfig: {
+                    updatedAt: 1000,
+                    customAPIs: [
+                        { name: '夸克', url: 'https://adapter.example/t/a/s/quark/', detail: '', isAdult: false, updatedAt: 1000 }
+                    ],
+                    selectedAPIs: ['custom_0', 'lzi'],
+                    selectedCustomUrls: ['https://adapter.example/t/a/s/quark'],
+                    selectedUpdatedAt: 1000,
+                    prefs: {}
+                }
+            }
+        }),
+        env
+    });
+
+    // Device B has AList at index 0 with newer selectedUpdatedAt
+    const res = await onRequest({
+        request: makeReq('POST', key, {
+            history: [],
+            searchHistory: [],
+            settings: {
+                userConfig: {
+                    updatedAt: 2000,
+                    customAPIs: [
+                        { name: 'AList', url: 'https://alist.example/api', detail: '', isAdult: false, updatedAt: 2000 }
+                    ],
+                    selectedAPIs: ['custom_0', 'zy360'],
+                    selectedCustomUrls: ['https://alist.example/api'],
+                    selectedUpdatedAt: 2000,
+                    prefs: {}
+                }
+            }
+        }),
+        env
+    });
+    const data = await res.json();
+    assert.equal(data.settings.userConfig.customAPIs.length, 2);
+    assert.deepEqual(
+        data.settings.userConfig.customAPIs.map(a => a.name).sort(),
+        ['AList', '夸克']
+    );
+    // Built-in selection comes from Device B (newer), while BOTH custom URLs remain selected and remapped
+    assert.ok(data.settings.userConfig.selectedAPIs.includes('zy360'));
+    assert.ok(!data.settings.userConfig.selectedAPIs.includes('lzi'));
+    assert.ok(data.settings.userConfig.selectedAPIs.includes('custom_0'));
+    assert.ok(data.settings.userConfig.selectedAPIs.includes('custom_1'));
+    assert.equal(data.settings.userConfig.selectedCustomUrls.length, 2);
+});
+
+test('sync respects deletedCustomAPIs tombstones and restores on newer re-add', async () => {
+    const db = createMockD1();
+    const env = { PASSWORD: 'test-password', LIBRETV_DB: db };
+    const key = sha256('LibreTV-SyncKey-v2::tombstone-restore-1');
+
+    // Add API at t=1000
+    await onRequest({
+        request: makeReq('POST', key, {
+            history: [],
+            searchHistory: [],
+            settings: {
+                userConfig: {
+                    updatedAt: 1000,
+                    customAPIs: [{ name: 'Old', url: 'https://old.example/api/', detail: '', isAdult: false, updatedAt: 1000 }],
+                    selectedAPIs: ['custom_0'],
+                    selectedUpdatedAt: 1000,
+                    prefs: {}
+                }
+            }
+        }),
+        env
+    });
+
+    // Delete API at t=2000
+    const delRes = await onRequest({
+        request: makeReq('POST', key, {
+            history: [],
+            searchHistory: [],
+            settings: {
+                userConfig: {
+                    updatedAt: 2000,
+                    customAPIs: [],
+                    deletedCustomAPIs: { 'https://old.example/api': 2000 },
+                    selectedAPIs: [],
+                    selectedUpdatedAt: 2000,
+                    prefs: {}
+                }
+            }
+        }),
+        env
+    });
+    assert.equal((await delRes.json()).settings.userConfig.customAPIs.length, 0);
+
+    // Stale device with old API at t=1000 cannot resurrect it
+    const staleRes = await onRequest({
+        request: makeReq('POST', key, {
+            history: [],
+            searchHistory: [],
+            settings: {
+                userConfig: {
+                    updatedAt: 1000,
+                    customAPIs: [{ name: 'Old', url: 'https://old.example/api', detail: '', isAdult: false, updatedAt: 1000 }],
+                    selectedAPIs: ['custom_0'],
+                    selectedUpdatedAt: 1000,
+                    prefs: {}
+                }
+            }
+        }),
+        env
+    });
+    assert.equal((await staleRes.json()).settings.userConfig.customAPIs.length, 0);
+
+    // Re-adding at t=3000 restores it
+    const readdRes = await onRequest({
+        request: makeReq('POST', key, {
+            history: [],
+            searchHistory: [],
+            settings: {
+                userConfig: {
+                    updatedAt: 3000,
+                    customAPIs: [{ name: 'Restored', url: 'https://old.example/api', detail: '', isAdult: false, updatedAt: 3000 }],
+                    selectedAPIs: ['custom_0'],
+                    selectedUpdatedAt: 3000,
+                    prefs: {}
+                }
+            }
+        }),
+        env
+    });
+    const restored = await readdRes.json();
+    assert.equal(restored.settings.userConfig.customAPIs.length, 1);
+    assert.equal(restored.settings.userConfig.customAPIs[0].name, 'Restored');
 });

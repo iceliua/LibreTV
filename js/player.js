@@ -1610,7 +1610,7 @@ function cycleEnhanceMode() {
     currentEnhanceIndex = (currentEnhanceIndex + 1) % ENHANCE_MODES.length;
     const mode = ENHANCE_MODES[currentEnhanceIndex];
     try { localStorage.setItem('videoEnhanceMode', mode.key); } catch {}
-    window.CloudSync?.markUserConfigUpdated?.();
+    window.CloudSync?.markUserConfigUpdated?.('prefs');
     applyEnhanceMode();
     if (typeof showShortcutHint === 'function') {
         showShortcutHint(`画质增强: ${mode.label}`, 'fullscreen');
@@ -1813,7 +1813,7 @@ function onQualitySelectChange(val) {
     if (val === 'highest') {
         preferredQuality = 'highest';
         try { localStorage.setItem('preferredQuality', 'highest'); } catch {}
-        window.CloudSync?.markUserConfigUpdated?.();
+        window.CloudSync?.markUserConfigUpdated?.('prefs');
         if (currentHls && Array.isArray(currentHls.levels) && currentHls.levels.length > 1) {
             const bestIdx = getHighestHlsLevelIndex(currentHls);
             currentHls.currentLevel = bestIdx;
@@ -1826,7 +1826,7 @@ function onQualitySelectChange(val) {
     if (val === 'auto') {
         preferredQuality = 'auto';
         try { localStorage.setItem('preferredQuality', 'auto'); } catch {}
-        window.CloudSync?.markUserConfigUpdated?.();
+        window.CloudSync?.markUserConfigUpdated?.('prefs');
         if (currentHls) {
             currentHls.currentLevel = -1;
             currentHls.nextLevel = -1;

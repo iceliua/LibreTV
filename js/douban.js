@@ -303,6 +303,7 @@ function initDouban() {
         doubanToggle.addEventListener('change', function(e) {
             const isChecked = e.target.checked;
             localStorage.setItem('doubanEnabled', isChecked);
+            window.CloudSync?.markUserConfigUpdated?.('prefs');
             
             // 更新开关外观
             if (isChecked) {

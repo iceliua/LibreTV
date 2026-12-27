@@ -126,6 +126,7 @@ document.addEventListener('DOMContentLoaded', function () {
             localStorage.setItem('preferredQuality', checked ? 'highest' : 'auto');
             if (hqBg) hqBg.classList.toggle('bg-pink-600', checked);
             if (hqDot) hqDot.classList.toggle('translate-x-6', checked);
+            window.CloudSync?.markUserConfigUpdated?.('prefs');
             showToast(checked ? '已设为优先最高画质' : '已设为自动画质', 'info');
         });
     }
@@ -348,15 +349,21 @@ function updateCustomApi(index) {
     }
     if (url.endsWith('/')) url = url.slice(0, -1);
     // 保存 detail 字段
-    customAPIs[index] = { name, url, detail, isAdult };
+    const oldUrl = customAPIs[index]?.url || '';
+    customAPIs[index] = { name, url, detail, isAdult, updatedAt: Date.now() };
     localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
     if (isAdult) {
         selectedAPIs = selectedAPIs.filter(id => id !== 'custom_' + index);
         localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
     }
+    const normOld = String(oldUrl).trim().replace(/\/+$/, '').toLowerCase();
+    const normNew = String(url).trim().replace(/\/+$/, '').toLowerCase();
+    if (normOld && normOld !== normNew) {
+        window.CloudSync?.markCustomApiDeleted?.(oldUrl);
+    }
     renderCustomAPIsList();
     updateSelectedApiCount();
-    window.CloudSync?.markUserConfigUpdated?.();
+    window.CloudSync?.markUserConfigUpdated?.(isAdult ? 'custom_and_selected' : 'custom');
     checkAdultAPIsSelected();
     restoreAddCustomApiButtons();
     nameInput.value = '';
@@ -417,7 +424,7 @@ function updateSelectedAPIs() {
 
     // 更新显示选中的API数量
     updateSelectedApiCount();
-    window.CloudSync?.markUserConfigUpdated?.();
+    window.CloudSync?.markUserConfigUpdated?.('selected');
 }
 
 // 更新选中的API数量显示
@@ -613,7 +620,7 @@ function addCustomApi() {
         url = url.slice(0, -1);
     }
     // 保存 detail 字段
-    customAPIs.push({ name, url, detail, isAdult });
+    customAPIs.push({ name, url, detail, isAdult, updatedAt: Date.now() });
     localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
     const newApiIndex = customAPIs.length - 1;
     if (!isAdult) {
@@ -625,7 +632,7 @@ function addCustomApi() {
     renderCustomAPIsList();
     updateSelectedApiCount();
     checkAdultAPIsSelected();
-    window.CloudSync?.markUserConfigUpdated?.();
+    window.CloudSync?.markUserConfigUpdated?.(isAdult ? 'custom' : 'custom_and_selected');
     nameInput.value = '';
     urlInput.value = '';
     if (detailInput) detailInput.value = '';
@@ -643,6 +650,7 @@ function removeCustomApi(index) {
     if (index < 0 || index >= customAPIs.length) return;
 
     const apiName = customAPIs[index].name;
+    const removedUrl = customAPIs[index].url || '';
 
     // 从列表中移除API
     customAPIs.splice(index, 1);
@@ -670,7 +678,8 @@ function removeCustomApi(index) {
 
     // 更新选中的API数量
     updateSelectedApiCount();
-    window.CloudSync?.markUserConfigUpdated?.();
+    window.CloudSync?.markCustomApiDeleted?.(removedUrl);
+    window.CloudSync?.markUserConfigUpdated?.('selected');
 
     // 重新检查成人API选中状态
     checkAdultAPIsSelected();
@@ -966,7 +975,7 @@ function setupEventListeners() {
     if (yellowFilterToggle) {
         yellowFilterToggle.addEventListener('change', function (e) {
             localStorage.setItem('yellowFilterEnabled', e.target.checked);
-            window.CloudSync?.markUserConfigUpdated?.();
+            window.CloudSync?.markUserConfigUpdated?.('prefs');
 
             // 控制黄色内容接口的显示状态
             const adultdiv = document.getElementById('adultdiv');
@@ -988,7 +997,7 @@ function setupEventListeners() {
     if (adFilterToggle) {
         adFilterToggle.addEventListener('change', function (e) {
             localStorage.setItem(PLAYER_CONFIG.adFilteringStorage, e.target.checked);
-            window.CloudSync?.markUserConfigUpdated?.();
+            window.CloudSync?.markUserConfigUpdated?.('prefs');
         });
     }
 }
@@ -2402,6 +2411,10 @@ async function importConfigFromUrl() {
             for (let item in config.data) {
                 localStorage.setItem(item, config.data[item]);
             }
+            window.CloudSync?.markUserConfigUpdated?.('all');
+            if (window.CloudSync?.pushNow) {
+                try { await window.CloudSync.pushNow(); } catch {}
+            }
 
             showToast('配置文件导入成功，3 秒后自动刷新本页面。', 'success');
             setTimeout(() => {
@@ -2453,6 +2466,10 @@ async function importConfig() {
             // 导入配置
             for (let item in config.data) {
                 localStorage.setItem(item, config.data[item]);
+            }
+            window.CloudSync?.markUserConfigUpdated?.('all');
+            if (window.CloudSync?.pushNow) {
+                try { await window.CloudSync.pushNow(); } catch {}
             }
 
             showToast('配置文件导入成功，3 秒后自动刷新本页面。', 'success');
@@ -2611,6 +2628,7 @@ function clearAllCustomApis() {
         return;
     }
     // 保留 18+ 独立专区源，避免误删 adult.html 配置
+    const removedUrls = customAPIs.filter(api => api && !api.isAdult && api.url).map(api => api.url);
     const keptAdultApis = customAPIs.filter(api => api && api.isAdult);
     customAPIs = keptAdultApis;
     localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
@@ -2622,7 +2640,8 @@ function clearAllCustomApis() {
     initAPICheckboxes();
     renderCustomAPIsList();
     updateSelectedApiCount();
-    window.CloudSync?.markUserConfigUpdated?.();
+    window.CloudSync?.markCustomApiDeleted?.(removedUrls);
+    window.CloudSync?.markUserConfigUpdated?.('selected');
     showToast(
         keptAdultApis.length > 0
             ? `已清空 ${regularCount} 个常规自定义API（已保留 ${keptAdultApis.length} 个独立专区源）`
@@ -2770,13 +2789,14 @@ function showImportSourcesModal() {
             showToast(`常规自定义源已达上限 (${MAX_CUSTOM_APIS} 个)，请先清空或删除部分源`, 'warning');
             return;
         }
+        const importTs = Date.now();
         toAdd.forEach(s => {
-            customAPIs.push({ name: s.name, url: s.url, detail: s.detail || '', isAdult: Boolean(s.isAdult) });
+            customAPIs.push({ name: s.name, url: s.url, detail: s.detail || '', isAdult: Boolean(s.isAdult), updatedAt: importTs });
         });
         localStorage.setItem('customAPIs', JSON.stringify(customAPIs));
         renderCustomAPIsList();
         updateSelectedApiCount();
-        window.CloudSync?.markUserConfigUpdated?.();
+        window.CloudSync?.markUserConfigUpdated?.('custom');
         close();
         const extraHint = checkedAdult.length > 0 ? `（含 ${checkedAdult.length} 个 18+ 源已隔离至独立专区）` : '，建议点击“一键测速筛选”选出最快源';
         showToast(`已导入 ${toAdd.length} 个影视源${extraHint}`, 'success');
@@ -2805,7 +2825,22 @@ window.refreshSettingsFromStorage = function () {
         }
         const df = document.getElementById('doubanToggle');
         if (df && localStorage.getItem('doubanEnabled') !== null) {
-            df.checked = localStorage.getItem('doubanEnabled') === 'true';
+            const isDouban = localStorage.getItem('doubanEnabled') === 'true';
+            df.checked = isDouban;
+            const dBg = df.nextElementSibling;
+            const dDot = dBg ? dBg.nextElementSibling : null;
+            if (dBg) dBg.classList.toggle('bg-pink-600', isDouban);
+            if (dDot) dDot.classList.toggle('translate-x-6', isDouban);
+            if (typeof updateDoubanVisibility === 'function') updateDoubanVisibility();
+        }
+        const hq = document.getElementById('highQualityToggle');
+        if (hq && localStorage.getItem('preferredQuality') !== null) {
+            const isHigh = (localStorage.getItem('preferredQuality') || 'highest') === 'highest';
+            hq.checked = isHigh;
+            const hBg = hq.nextElementSibling;
+            const hDot = hBg ? hBg.nextElementSibling : null;
+            if (hBg) hBg.classList.toggle('bg-pink-600', isHigh);
+            if (hDot) hDot.classList.toggle('translate-x-6', isHigh);
         }
     } catch {}
     if (typeof initAPICheckboxes === 'function') initAPICheckboxes();

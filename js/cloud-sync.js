@@ -7,6 +7,12 @@
     const LEGACY_PROFILE_KEY = 'syncProfileName';
     const CLEARED_AT_KEY = 'historyClearedAt';
     const CONFIG_UPDATED_AT_KEY = 'userConfigUpdatedAt';
+    const DELETED_CUSTOM_APIS_KEY = 'deletedCustomAPIs';
+    const SELECTED_UPDATED_AT_KEY = 'selectedApisUpdatedAt';
+    const PREFS_UPDATED_AT_KEY = 'prefsUpdatedAt';
+    const MAX_CUSTOM_APIS = 50;
+    const MAX_DELETED_CUSTOM_APIS = 100;
+    const MAX_SELECTED_APIS = 100;
     const PREF_SYNC_KEYS = [
         'yellowFilterEnabled',
         'adFilteringEnabled',
@@ -161,20 +167,77 @@
         }).filter(Boolean);
     }
 
+    function normalizeCustomApiKey(url) {
+        return String(url || '').trim().replace(/\/+$/, '').toLowerCase();
+    }
+
+    function readDeletedCustomAPIs() {
+        try {
+            const parsed = JSON.parse(localStorage.getItem(DELETED_CUSTOM_APIS_KEY) || '{}');
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+            const out = {};
+            for (const [k, v] of Object.entries(parsed)) {
+                const key = normalizeCustomApiKey(k);
+                const ts = Number(v) || 0;
+                if (key && ts > 0) out[key] = ts;
+            }
+            return out;
+        } catch {
+            return {};
+        }
+    }
+
+    function writeDeletedCustomAPIs(mapObj) {
+        const entries = Object.entries(mapObj || {})
+            .map(([k, v]) => [normalizeCustomApiKey(k), Number(v) || 0])
+            .filter(([k, v]) => k && v > 0)
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, MAX_DELETED_CUSTOM_APIS);
+        const out = Object.fromEntries(entries);
+        try {
+            localStorage.setItem(DELETED_CUSTOM_APIS_KEY, JSON.stringify(out));
+        } catch {}
+        return out;
+    }
+
+    function resolveCustomSelectedUrls(cfg) {
+        if (!cfg || typeof cfg !== 'object') return [];
+        if (Array.isArray(cfg.selectedCustomUrls) && cfg.selectedCustomUrls.length > 0) {
+            return Array.from(new Set(cfg.selectedCustomUrls.map(normalizeCustomApiKey).filter(Boolean)));
+        }
+        const urls = [];
+        const customList = Array.isArray(cfg.customAPIs) ? cfg.customAPIs : [];
+        const selectedList = Array.isArray(cfg.selectedAPIs) ? cfg.selectedAPIs : [];
+        for (const id of selectedList) {
+            const s = String(id || '').trim();
+            if (!s.startsWith('custom_')) continue;
+            const idx = parseInt(s.slice(7), 10);
+            if (!Number.isNaN(idx) && customList[idx] && customList[idx].url) {
+                const norm = normalizeCustomApiKey(customList[idx].url);
+                if (norm) urls.push(norm);
+            }
+        }
+        return Array.from(new Set(urls));
+    }
+
     function collectUserConfig() {
         let customAPIs = [];
         let selectedAPIs = [];
         const prefs = {};
         let updatedAt = 0;
+        let selectedUpdatedAt = 0;
+        let prefsUpdatedAt = 0;
 
         try {
             const parsed = JSON.parse(localStorage.getItem('customAPIs') || '[]');
-            if (Array.isArray(parsed)) customAPIs = parsed.slice(0, 50);
+            if (Array.isArray(parsed)) customAPIs = parsed.slice(0, MAX_CUSTOM_APIS);
         } catch {}
+        const deletedCustomAPIs = readDeletedCustomAPIs();
         try {
             const parsed = JSON.parse(localStorage.getItem('selectedAPIs') || '[]');
-            if (Array.isArray(parsed)) selectedAPIs = parsed.slice(0, 100);
+            if (Array.isArray(parsed)) selectedAPIs = parsed.slice(0, MAX_SELECTED_APIS);
         } catch {}
+        const selectedCustomUrls = resolveCustomSelectedUrls({ customAPIs, selectedAPIs });
         for (const k of PREF_SYNC_KEYS) {
             try {
                 const v = localStorage.getItem(k);
@@ -184,11 +247,22 @@
         try {
             updatedAt = Math.max(0, Number(localStorage.getItem(CONFIG_UPDATED_AT_KEY) || '0') || 0);
         } catch {}
-        // 首次开启同步且本地已有自定义 API（如夸克）时，赋最小有效时间戳 1，避免被空云端覆盖
-        if (updatedAt === 0 && customAPIs.length > 0) {
-            updatedAt = 1;
-        }
-        return { updatedAt, customAPIs, selectedAPIs, prefs };
+        try {
+            selectedUpdatedAt = Math.max(0, Number(localStorage.getItem(SELECTED_UPDATED_AT_KEY) || '0') || 0);
+        } catch {}
+        try {
+            prefsUpdatedAt = Math.max(0, Number(localStorage.getItem(PREFS_UPDATED_AT_KEY) || '0') || 0);
+        } catch {}
+        return {
+            updatedAt,
+            customAPIs,
+            deletedCustomAPIs,
+            selectedAPIs,
+            selectedCustomUrls,
+            selectedUpdatedAt,
+            prefs,
+            prefsUpdatedAt
+        };
     }
 
     function collectLocalPayload() {
@@ -400,35 +474,243 @@
             localStorage.setItem('watchFavorites', JSON.stringify(mergedFavs));
         }
 
-        // 5. 合并个人配置（自定义 API / 已选源 / 过滤与画质偏好）
+        // 5. 合并个人配置（自定义 API 并集 + 墓碑删除，selectedAPIs / prefs 独立时间戳）
         const remoteCfg = (remote.settings && remote.settings.userConfig && typeof remote.settings.userConfig === 'object')
             ? remote.settings.userConfig
             : null;
-        const localCfg = local.settings.userConfig || { updatedAt: 0, customAPIs: [], selectedAPIs: [], prefs: {} };
-        const remoteCfgTs = remoteCfg ? (Number(remoteCfg.updatedAt) || 0) : 0;
-        const localCfgTs = Number(localCfg.updatedAt) || 0;
-        if (remoteCfg && remoteCfgTs > localCfgTs) {
+        const localCfg = local.settings.userConfig || {
+            updatedAt: 0,
+            customAPIs: [],
+            deletedCustomAPIs: {},
+            selectedAPIs: [],
+            selectedCustomUrls: [],
+            selectedUpdatedAt: 0,
+            prefs: {},
+            prefsUpdatedAt: 0
+        };
+
+        const remoteCfgTs = remoteCfg ? Math.max(0, Number(remoteCfg.updatedAt) || 0) : 0;
+        const localCfgTs = Math.max(0, Number(localCfg.updatedAt) || 0);
+        let uiNeedsRefresh = false;
+
+        // 5a. 合并自定义源删除墓碑
+        const deletedApiMap = new Map();
+        const remoteDeletedApis = (remoteCfg && remoteCfg.deletedCustomAPIs && typeof remoteCfg.deletedCustomAPIs === 'object')
+            ? remoteCfg.deletedCustomAPIs
+            : {};
+        for (const [k, v] of Object.entries(remoteDeletedApis)) {
+            const key = normalizeCustomApiKey(k);
+            const ts = Number(v) || 0;
+            if (key && ts > 0) deletedApiMap.set(key, ts);
+        }
+        for (const [k, v] of Object.entries(localCfg.deletedCustomAPIs || {})) {
+            const key = normalizeCustomApiKey(k);
+            const ts = Number(v) || 0;
+            if (!key || ts <= 0) continue;
+            if (ts > (deletedApiMap.get(key) || 0)) {
+                deletedApiMap.set(key, ts);
+                localHasExtra = true;
+            }
+        }
+        const mergedDeletedApisObj = Object.fromEntries(
+            Array.from(deletedApiMap.entries()).sort((a, b) => b[1] - a[1]).slice(0, MAX_DELETED_CUSTOM_APIS)
+        );
+        if (Object.keys(mergedDeletedApisObj).length > 0 || Object.keys(remoteDeletedApis).length > 0) {
             try {
-                if (Array.isArray(remoteCfg.customAPIs)) {
-                    localStorage.setItem('customAPIs', JSON.stringify(remoteCfg.customAPIs));
+                localStorage.setItem(DELETED_CUSTOM_APIS_KEY, JSON.stringify(mergedDeletedApisObj));
+            } catch {}
+        }
+
+        // 5b. 按规范化 URL 并集合并 customAPIs（尊重删除墓碑，永不被空设备抹掉）
+        const remoteCustomList = (remoteCfg && Array.isArray(remoteCfg.customAPIs)) ? remoteCfg.customAPIs : [];
+        const localCustomList = Array.isArray(localCfg.customAPIs) ? localCfg.customAPIs : [];
+        const remoteApiByUrl = new Map();
+        const apiMap = new Map();
+
+        for (const item of remoteCustomList) {
+            const key = normalizeCustomApiKey(item?.url);
+            if (!key) continue;
+            const normItem = {
+                name: String(item.name || '').trim(),
+                url: String(item.url || '').trim(),
+                detail: String(item.detail || '').trim(),
+                isAdult: Boolean(item.isAdult),
+                updatedAt: Math.max(0, Number(item.updatedAt) || 0)
+            };
+            remoteApiByUrl.set(key, normItem);
+            const delTs = deletedApiMap.get(key) || 0;
+            if (delTs > 0 && normItem.updatedAt <= delTs) continue;
+            apiMap.set(key, normItem);
+        }
+
+        for (const item of localCustomList) {
+            const key = normalizeCustomApiKey(item?.url);
+            if (!key) continue;
+            const normItem = {
+                name: String(item.name || '').trim(),
+                url: String(item.url || '').trim(),
+                detail: String(item.detail || '').trim(),
+                isAdult: Boolean(item.isAdult),
+                updatedAt: Math.max(0, Number(item.updatedAt) || 0)
+            };
+            const delTs = deletedApiMap.get(key) || 0;
+            if (delTs > 0 && normItem.updatedAt <= delTs) continue;
+
+            const remoteItem = remoteApiByUrl.get(key);
+            if (!remoteItem) {
+                localHasExtra = true;
+                apiMap.set(key, normItem);
+            } else {
+                const prev = apiMap.get(key);
+                const prevTs = prev ? prev.updatedAt : -1;
+                if (normItem.updatedAt > prevTs) {
+                    apiMap.set(key, normItem);
+                    localHasExtra = true;
+                } else if (
+                    normItem.updatedAt === prevTs &&
+                    (normItem.name !== prev.name || normItem.detail !== prev.detail || normItem.isAdult !== prev.isAdult)
+                ) {
+                    apiMap.set(key, normItem);
+                    localHasExtra = true;
                 }
-                if (Array.isArray(remoteCfg.selectedAPIs)) {
-                    localStorage.setItem('selectedAPIs', JSON.stringify(remoteCfg.selectedAPIs));
-                }
-                if (remoteCfg.prefs && typeof remoteCfg.prefs === 'object') {
-                    for (const k of PREF_SYNC_KEYS) {
-                        if (remoteCfg.prefs[k] !== undefined && remoteCfg.prefs[k] !== null && remoteCfg.prefs[k] !== '') {
-                            localStorage.setItem(k, String(remoteCfg.prefs[k]));
-                        }
+            }
+        }
+
+        const mergedCustomAPIs = Array.from(apiMap.values()).slice(0, MAX_CUSTOM_APIS);
+        const prevLocalCustomJson = JSON.stringify(localCustomList.map(a => ({
+            name: String(a?.name || '').trim(),
+            url: String(a?.url || '').trim(),
+            detail: String(a?.detail || '').trim(),
+            isAdult: Boolean(a?.isAdult),
+            updatedAt: Math.max(0, Number(a?.updatedAt) || 0)
+        })));
+        const nextCustomJson = JSON.stringify(mergedCustomAPIs);
+        if (nextCustomJson !== prevLocalCustomJson) {
+            try {
+                localStorage.setItem('customAPIs', nextCustomJson);
+                uiNeedsRefresh = true;
+            } catch {}
+        }
+
+        // 5c. 独立合并 selectedAPIs（按 selectedUpdatedAt，按 URL 重映射 custom_ 下标）
+        const remoteSelectedList = (remoteCfg && Array.isArray(remoteCfg.selectedAPIs))
+            ? remoteCfg.selectedAPIs.map(s => String(s || '').trim()).filter(Boolean)
+            : [];
+        const localSelectedList = Array.isArray(localCfg.selectedAPIs)
+            ? localCfg.selectedAPIs.map(s => String(s || '').trim()).filter(Boolean)
+            : [];
+        const remoteSelectedTs = remoteCfg
+            ? (remoteCfg.selectedUpdatedAt !== undefined
+                ? Math.max(0, Number(remoteCfg.selectedUpdatedAt) || 0)
+                : (remoteSelectedList.length > 0 ? remoteCfgTs : 0))
+            : 0;
+        const localSelectedTs = Math.max(0, Number(localCfg.selectedUpdatedAt) || 0);
+
+        let selWinnerIsRemote = false;
+        if (remoteSelectedTs > localSelectedTs) {
+            selWinnerIsRemote = true;
+        } else if (remoteSelectedTs === localSelectedTs && localSelectedList.length === 0 && remoteSelectedList.length > 0) {
+            selWinnerIsRemote = true;
+        }
+
+        const localCustomUrls = resolveCustomSelectedUrls(localCfg);
+        const remoteCustomUrls = remoteCfg ? resolveCustomSelectedUrls({
+            customAPIs: remoteCustomList,
+            selectedAPIs: remoteSelectedList,
+            selectedCustomUrls: remoteCfg.selectedCustomUrls
+        }) : [];
+
+        const winnerSelected = selWinnerIsRemote ? remoteSelectedList : localSelectedList;
+        const winnerKnownUrls = new Set(
+            (selWinnerIsRemote ? remoteCustomList : localCustomList).map(a => normalizeCustomApiKey(a?.url)).filter(Boolean)
+        );
+        const winnerCustomUrls = selWinnerIsRemote ? remoteCustomUrls : localCustomUrls;
+        const otherCustomUrls = selWinnerIsRemote ? localCustomUrls : remoteCustomUrls;
+        const urlSet = new Set(winnerCustomUrls);
+        let addedLocalCustomUrl = false;
+        for (const u of otherCustomUrls) {
+            if (!winnerKnownUrls.has(u)) {
+                urlSet.add(u);
+                if (selWinnerIsRemote) addedLocalCustomUrl = true;
+            }
+        }
+
+        const urlToIdx = new Map();
+        mergedCustomAPIs.forEach((a, idx) => {
+            const k = normalizeCustomApiKey(a.url);
+            if (k && !urlToIdx.has(k)) urlToIdx.set(k, idx);
+        });
+        const builtInSel = winnerSelected.filter(s => !s.startsWith('custom_'));
+        const mappedCustomSel = [];
+        for (const u of urlSet) {
+            if (urlToIdx.has(u)) mappedCustomSel.push(`custom_${urlToIdx.get(u)}`);
+        }
+        const mergedSelectedAPIs = Array.from(new Set([...builtInSel, ...mappedCustomSel])).slice(0, MAX_SELECTED_APIS);
+
+        if (selWinnerIsRemote || JSON.stringify(mergedSelectedAPIs) !== JSON.stringify(localSelectedList)) {
+            if (mergedSelectedAPIs.length > 0 || (remoteSelectedTs > localSelectedTs)) {
+                try {
+                    localStorage.setItem('selectedAPIs', JSON.stringify(mergedSelectedAPIs));
+                    uiNeedsRefresh = true;
+                } catch {}
+            }
+            if (remoteSelectedTs > localSelectedTs) {
+                try { localStorage.setItem(SELECTED_UPDATED_AT_KEY, String(remoteSelectedTs)); } catch {}
+            }
+        }
+        if (
+            localSelectedTs > remoteSelectedTs ||
+            (remoteSelectedList.length === 0 && localSelectedList.length > 0) ||
+            addedLocalCustomUrl
+        ) {
+            localHasExtra = true;
+        }
+
+        // 5d. 独立合并偏好开关（按 prefsUpdatedAt）
+        const remotePrefs = (remoteCfg && remoteCfg.prefs && typeof remoteCfg.prefs === 'object') ? remoteCfg.prefs : {};
+        const localPrefs = (localCfg.prefs && typeof localCfg.prefs === 'object') ? localCfg.prefs : {};
+        const remotePrefsTs = remoteCfg
+            ? (remoteCfg.prefsUpdatedAt !== undefined
+                ? Math.max(0, Number(remoteCfg.prefsUpdatedAt) || 0)
+                : (Object.keys(remotePrefs).length > 0 ? remoteCfgTs : 0))
+            : 0;
+        const localPrefsTs = Math.max(0, Number(localCfg.prefsUpdatedAt) || 0);
+
+        if (remotePrefsTs > localPrefsTs) {
+            let prefChanged = false;
+            for (const k of PREF_SYNC_KEYS) {
+                if (remotePrefs[k] !== undefined && remotePrefs[k] !== null && remotePrefs[k] !== '') {
+                    const nextVal = String(remotePrefs[k]);
+                    if (localStorage.getItem(k) !== nextVal) {
+                        try { localStorage.setItem(k, nextVal); } catch {}
+                        prefChanged = true;
                     }
                 }
-                localStorage.setItem(CONFIG_UPDATED_AT_KEY, String(remoteCfgTs));
-                if (typeof window.refreshSettingsFromStorage === 'function') {
-                    window.refreshSettingsFromStorage();
+            }
+            try { localStorage.setItem(PREFS_UPDATED_AT_KEY, String(remotePrefsTs)); } catch {}
+            if (prefChanged) uiNeedsRefresh = true;
+        } else {
+            // 对本地缺失的偏好键从云端补齐
+            for (const k of PREF_SYNC_KEYS) {
+                if (
+                    (localPrefs[k] === undefined || localPrefs[k] === '') &&
+                    remotePrefs[k] !== undefined && remotePrefs[k] !== null && remotePrefs[k] !== ''
+                ) {
+                    try { localStorage.setItem(k, String(remotePrefs[k])); } catch {}
+                    uiNeedsRefresh = true;
                 }
-            } catch {}
-        } else if (localCfgTs > remoteCfgTs) {
-            localHasExtra = true;
+            }
+            if (localPrefsTs > remotePrefsTs) {
+                localHasExtra = true;
+            }
+        }
+
+        const nextCfgTs = Math.max(remoteCfgTs, localCfgTs);
+        if (nextCfgTs > localCfgTs) {
+            try { localStorage.setItem(CONFIG_UPDATED_AT_KEY, String(nextCfgTs)); } catch {}
+        }
+        if (uiNeedsRefresh && typeof window.refreshSettingsFromStorage === 'function') {
+            window.refreshSettingsFromStorage();
         }
 
         // 刷新页面 UI
@@ -501,7 +783,11 @@
             if (localHasExtra) {
                 schedulePush();
             } else if (manual && typeof showToast === 'function') {
-                showToast('个人云端记录已同步', 'success');
+                const histCount = Array.isArray(data.history) ? data.history.length : 0;
+                const customCount = Array.isArray(data.settings?.userConfig?.customAPIs)
+                    ? data.settings.userConfig.customAPIs.length
+                    : 0;
+                showToast(`个人云端已同步（观看记录 ${histCount} 条，自定义API ${customCount} 个）`, 'success');
             }
             return true;
         } catch {
@@ -549,7 +835,11 @@
             isSyncAvailable = true;
             updateStatusUI('connected');
             if (options.manual && typeof showToast === 'function') {
-                showToast('已同步到个人云端', 'success');
+                const histCount = Array.isArray(data.history) ? data.history.length : payload.history.length;
+                const customCount = Array.isArray(data.settings?.userConfig?.customAPIs)
+                    ? data.settings.userConfig.customAPIs.length
+                    : payload.settings.userConfig.customAPIs.length;
+                showToast(`已同步到个人云端（观看记录 ${histCount} 条，自定义API ${customCount} 个）`, 'success');
             }
             return true;
         } catch {
@@ -575,10 +865,63 @@
         schedulePush();
     }
 
-    function markUserConfigUpdated() {
+    function markUserConfigUpdated(scope = 'all') {
+        const now = Date.now();
+        const normScope = String(scope || 'all');
+        const touchCustom = normScope === 'all' || normScope === 'custom' || normScope === 'custom_and_selected';
+        const touchSelected = normScope === 'all' || normScope === 'selected' || normScope === 'custom_and_selected';
+        const touchPrefs = normScope === 'all' || normScope === 'prefs';
+
         try {
-            localStorage.setItem(CONFIG_UPDATED_AT_KEY, String(Date.now()));
+            if (touchCustom) {
+                const rawCustom = JSON.parse(localStorage.getItem('customAPIs') || '[]');
+                if (Array.isArray(rawCustom)) {
+                    const deleted = readDeletedCustomAPIs();
+                    let deletedChanged = false;
+                    let customChanged = false;
+                    for (const item of rawCustom) {
+                        const key = normalizeCustomApiKey(item?.url);
+                        if (!key) continue;
+                        if (deleted[key] !== undefined) {
+                            delete deleted[key];
+                            deletedChanged = true;
+                        }
+                        if (!Number(item.updatedAt)) {
+                            item.updatedAt = now;
+                            customChanged = true;
+                        }
+                    }
+                    if (deletedChanged) writeDeletedCustomAPIs(deleted);
+                    if (customChanged) localStorage.setItem('customAPIs', JSON.stringify(rawCustom));
+                }
+            }
+            if (touchSelected) {
+                localStorage.setItem(SELECTED_UPDATED_AT_KEY, String(now));
+            }
+            if (touchPrefs) {
+                localStorage.setItem(PREFS_UPDATED_AT_KEY, String(now));
+            }
+            localStorage.setItem(CONFIG_UPDATED_AT_KEY, String(now));
         } catch {}
+        if (!isConfigured()) return;
+        schedulePush();
+    }
+
+    function markCustomApiDeleted(urls) {
+        const list = Array.isArray(urls) ? urls : [urls];
+        const now = Date.now();
+        const deleted = readDeletedCustomAPIs();
+        let changed = false;
+        for (const raw of list) {
+            const key = normalizeCustomApiKey(raw);
+            if (!key) continue;
+            deleted[key] = now;
+            changed = true;
+        }
+        if (changed) {
+            writeDeletedCustomAPIs(deleted);
+            try { localStorage.setItem(CONFIG_UPDATED_AT_KEY, String(now)); } catch {}
+        }
         if (!isConfigured()) return;
         schedulePush();
     }
@@ -648,14 +991,15 @@
             const toggleBtn = document.getElementById('toggleSyncPassBtn');
             if (toggleBtn) toggleBtn.textContent = '显示';
 
-            // 若云端尚无配置而本机有配置（如已添加的夸克自定义源），打上当前时间戳确保立刻上传保存
-            const remoteCfgTs = Number(data?.settings?.userConfig?.updatedAt) || 0;
-            if (remoteCfgTs <= 0) {
+            // 仅当云端尚无 selectedAPIs 且本机已有自定义源时，标记本机选择时间戳以便随并集一起上传
+            const remoteSelLen = Array.isArray(data?.settings?.userConfig?.selectedAPIs)
+                ? data.settings.userConfig.selectedAPIs.length
+                : 0;
+            if (remoteSelLen === 0) {
                 try {
                     const localCustom = JSON.parse(localStorage.getItem('customAPIs') || '[]');
-                    const localSelected = JSON.parse(localStorage.getItem('selectedAPIs') || '[]');
-                    if ((Array.isArray(localCustom) && localCustom.length > 0) || (Array.isArray(localSelected) && localSelected.length > 0)) {
-                        localStorage.setItem(CONFIG_UPDATED_AT_KEY, String(Date.now()));
+                    if (Array.isArray(localCustom) && localCustom.length > 0) {
+                        localStorage.setItem(SELECTED_UPDATED_AT_KEY, String(Date.now()));
                     }
                 } catch {}
             }
@@ -847,6 +1191,7 @@
         schedulePush,
         markHistoryCleared,
         markUserConfigUpdated,
+        markCustomApiDeleted,
         manualSync
     };
 })();

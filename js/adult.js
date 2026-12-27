@@ -202,23 +202,55 @@
 
     function saveAdultSourceAdditions(newItems) {
         const all = readAllCustomApis();
+        const now = Date.now();
+        let deletedMap = {};
+        try {
+            const rawDel = JSON.parse(localStorage.getItem('deletedCustomAPIs') || '{}');
+            if (rawDel && typeof rawDel === 'object' && !Array.isArray(rawDel)) deletedMap = rawDel;
+        } catch {}
+        let delChanged = false;
         for (const item of newItems) {
+            const url = normalizeUrl(item.url);
+            const normKey = url.replace(/\/+$/, '').toLowerCase();
+            if (normKey && deletedMap[normKey] !== undefined) {
+                delete deletedMap[normKey];
+                delChanged = true;
+            }
             all.push({
                 name: item.name,
-                url: normalizeUrl(item.url),
+                url,
                 detail: item.detail ? normalizeUrl(item.detail) : '',
-                isAdult: true
+                isAdult: true,
+                updatedAt: now
             });
         }
+        if (delChanged) {
+            try { localStorage.setItem('deletedCustomAPIs', JSON.stringify(deletedMap)); } catch {}
+        }
         localStorage.setItem('customAPIs', JSON.stringify(all));
+        try { localStorage.setItem('userConfigUpdatedAt', String(now)); } catch {}
+        window.CloudSync?.markUserConfigUpdated?.('custom');
         loadAdultSources();
     }
 
     function deleteAdultSourceByRawIndex(rawIndex) {
         const all = readAllCustomApis();
         if (rawIndex < 0 || rawIndex >= all.length) return;
+        const removedUrl = all[rawIndex]?.url || '';
+        const normKey = String(removedUrl).trim().replace(/\/+$/, '').toLowerCase();
+        const now = Date.now();
         all.splice(rawIndex, 1);
         localStorage.setItem('customAPIs', JSON.stringify(all));
+        if (normKey) {
+            try {
+                const rawDel = JSON.parse(localStorage.getItem('deletedCustomAPIs') || '{}');
+                const deletedMap = (rawDel && typeof rawDel === 'object' && !Array.isArray(rawDel)) ? rawDel : {};
+                deletedMap[normKey] = now;
+                localStorage.setItem('deletedCustomAPIs', JSON.stringify(deletedMap));
+            } catch {}
+        }
+        try { localStorage.setItem('userConfigUpdatedAt', String(now)); } catch {}
+        window.CloudSync?.markCustomApiDeleted?.(removedUrl);
 
         // 同步修正 selectedAPIs 中的 custom_ 下标（仅清理/前移非成人源引用）
         try {
