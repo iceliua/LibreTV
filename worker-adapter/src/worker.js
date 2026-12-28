@@ -3,7 +3,7 @@
 // 支持：MacCMS JSON 清洗优选 / MacCMS XML 转 JSON / 自定义 JSON 字段映射 / 多源聚合 / 签名 M3U8 播放反代
 // 可直接粘贴到 Cloudflare Workers 网页编辑器，或通过 wrangler deploy 部署。
 
-const VERSION = '1.2.3';
+const VERSION = '1.2.4';
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const QUARK_API_BASE = 'https://drive-pc.quark.cn/1/clouddrive';
 const QUARK_DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
@@ -25,6 +25,7 @@ const QUARK_CACHE_DIR_MAX = 16;
 const QUARK_SAVED_TTL_MS = 30 * 60 * 1000;
 const QUARK_SAVED_MAX = 128;
 const MAX_REDIRECT_HOPS = 5;
+const MAX_CACHEABLE_SEGMENT_BYTES = 25 * 1024 * 1024;
 const SAFE_PLAIN_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 const resolvedUrlCache = new Map();
@@ -2983,6 +2984,21 @@ async function handleStreamProxy(request, url, config, execCtx = null) {
     const upstreamTimeoutMs = isLikelyM3u8Target ? 10000 : 12000;
     const resolvedCacheKey = mode ? `${sourceKey}:${mode}:${ref}` : '';
 
+    // TS/媒体分片接入 Workers 边缘缓存（仅限非 Range、非 m3u8、非动态 mode 的 GET 请求）
+    const canEdgeCacheSeg = !mode && !isLikelyM3u8Target && request.method === 'GET' && !range;
+    const edgeCache = (canEdgeCacheSeg && typeof caches !== 'undefined' && caches.default) ? caches.default : null;
+    const segCacheKey = edgeCache
+        ? new Request(`${url.origin}/__seg_cache?src=${encodeURIComponent(sourceKey)}&u=${encodeURIComponent(targetUrl)}`, { method: 'GET' })
+        : null;
+    if (edgeCache && segCacheKey) {
+        const cachedSeg = await edgeCache.match(segCacheKey).catch(() => null);
+        if (cachedSeg) {
+            const hitHeaders = new Headers(cachedSeg.headers);
+            hitHeaders.set('X-Adapter-Cache', 'HIT');
+            return new Response(cachedSeg.body, { status: cachedSeg.status, headers: hitHeaders });
+        }
+    }
+
     let resp;
     let finalUrl;
     let lastFetchErr = null;
@@ -3051,6 +3067,18 @@ async function handleStreamProxy(request, url, config, execCtx = null) {
     }
     if (!outHeaders.has('cache-control')) {
         outHeaders.set('Cache-Control', 'public, max-age=3600');
+    }
+    if (edgeCache && segCacheKey && resp.status === 200) {
+        const cl = parseInt(resp.headers.get('content-length') || '0', 10);
+        if (!cl || cl <= MAX_CACHEABLE_SEGMENT_BYTES) {
+            outHeaders.set('X-Adapter-Cache', 'MISS');
+            const outResp = new Response(resp.body, { status: resp.status, headers: outHeaders });
+            const putPromise = edgeCache.put(segCacheKey, outResp.clone()).catch(() => {});
+            if (execCtx && typeof execCtx.waitUntil === 'function') {
+                execCtx.waitUntil(putPromise);
+            }
+            return outResp;
+        }
     }
     return new Response(resp.body, { status: resp.status, headers: outHeaders });
 }

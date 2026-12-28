@@ -127,6 +127,9 @@ let failedSourceCodes = new Set(); // 已失败/卡顿的源
 let lastExpiredRefreshKey = ''; // 防止 403 过期自动刷新死循环
 let stallWatchdogTimer = null;
 let startupWatchdogTimer = null;
+let qualityDropTimer = null;
+let lastCloudProgressPushAt = 0;
+let hasCheckedProgressQuota = false;
 let pendingResumeTime = 0; // 自动切源后需要续播的秒数
 let isAutoSwitching = false;
 let skipIntroSeconds = 0;
@@ -309,6 +312,10 @@ function clearWatchdogs() {
     if (startupWatchdogTimer) {
         clearTimeout(startupWatchdogTimer);
         startupWatchdogTimer = null;
+    }
+    if (qualityDropTimer) {
+        clearTimeout(qualityDropTimer);
+        qualityDropTimer = null;
     }
 }
 
@@ -878,12 +885,12 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                     }
                 }, { signal: mediaSignal });
 
-                video.addEventListener('pause', saveCurrentProgress, { signal: mediaSignal });
+                video.addEventListener('pause', () => saveCurrentProgress(true), { signal: mediaSignal });
                 let lastProgressSave = 0;
                 video.addEventListener('timeupdate', function () {
                     const now = Date.now();
-                    if (now - lastProgressSave > 5000) {
-                        saveCurrentProgress();
+                    if (now - lastProgressSave > 10000) {
+                        saveCurrentProgress(false);
                         lastProgressSave = now;
                     }
                     if (video.currentTime > 1) {
@@ -1009,6 +1016,37 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                 let playbackStarted = false;
                 // 跟踪视频是否出现bufferAppendError
                 let bufferAppendErrorCount = 0;
+                // 智能高画质：仅在缓冲卡顿时临时放开 ABR 降一档，恢复后自动升回
+                let autoDemotedFromHighest = false;
+
+                function tryDemoteQualityOnStall() {
+                    const selectVal = document.getElementById('qualitySelect')?.value || '';
+                    if (
+                        autoDemotedFromHighest ||
+                        !Array.isArray(hls.levels) ||
+                        hls.levels.length < 2 ||
+                        /^\d+$/.test(selectVal) ||
+                        (localStorage.getItem('preferredQuality') || 'highest') !== 'highest'
+                    ) {
+                        return false;
+                    }
+                    const ranked = hls.levels
+                        .map((lvl, idx) => ({
+                            idx,
+                            score: (Number(lvl?.height) || 0) * 1e6 + (Number(lvl?.bitrate) || 0)
+                        }))
+                        .sort((a, b) => b.score - a.score);
+                    const lowerIdx = ranked.length >= 2 ? ranked[1].idx : -1;
+                    if (lowerIdx < 0) return false;
+                    autoDemotedFromHighest = true;
+                    hls.currentLevel = -1;
+                    hls.nextLevel = -1;
+                    hls.nextAutoLevel = lowerIdx;
+                    if (typeof showToast === 'function') {
+                        showToast('网络波动，已临时降码保流畅（网速恢复后自动升回高画质）', 'info');
+                    }
+                    return true;
+                }
 
                 // 监听视频播放事件
                 video.addEventListener('playing', function () {
@@ -1022,36 +1060,47 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                     document.getElementById('error').style.display = 'none';
                 }, { signal: mediaSignal });
 
-                // 暂停与节流进度保存绑定到当前媒体生命周期（切换源/重建播放器后依然生效）
-                video.addEventListener('pause', saveCurrentProgress, { signal: mediaSignal });
-                let lastProgressSave = 0;
-                video.addEventListener('timeupdate', function () {
-                    const now = Date.now();
-                    if (now - lastProgressSave > 5000) {
-                        saveCurrentProgress();
-                        lastProgressSave = now;
-                    }
-                }, { signal: mediaSignal });
+                // 暂停即时同步 + 播放中每 10 秒本地保存（云同步节流到 45 秒）
+                video.addEventListener('pause', () => saveCurrentProgress(true), { signal: mediaSignal });
 
-                // 播放中卡顿看门狗：连续缓冲 > 8 秒自动切换下一源
+                // 播放中卡顿看门狗：5 秒先临时降码保流畅，18/12 秒仍卡顿再自动切源
                 video.addEventListener('waiting', function () {
-                    if (video.paused || !autoFailoverEnabled || window.isSwitchingVideo) return;
+                    if (video.paused || window.isSwitchingVideo) return;
+                    if (qualityDropTimer) clearTimeout(qualityDropTimer);
+                    qualityDropTimer = setTimeout(() => {
+                        if (!video.paused && video.readyState < 3 && !window.isSwitchingVideo) {
+                            tryDemoteQualityOnStall();
+                        }
+                    }, 5000);
+                    if (!autoFailoverEnabled) return;
                     if (stallWatchdogTimer) clearTimeout(stallWatchdogTimer);
                     stallWatchdogTimer = setTimeout(() => {
                         if (!video.paused && video.readyState < 3 && autoFailoverEnabled) {
                             autoSwitchToNextSource(video.currentTime || 0, '线路缓冲卡顿');
                         }
-                    }, 12000);
-                });
+                    }, isAdapterStreamUrl ? 18000 : 12000);
+                }, { signal: mediaSignal });
 
-                // 监听视频进度事件 + 自动跳过片尾
+                // 合并为单个 timeupdate 监听器（带 mediaSignal，防止切集泄漏）
+                let lastProgressSave = 0;
                 video.addEventListener('timeupdate', function () {
+                    const now = Date.now();
+                    if (now - lastProgressSave > 10000) {
+                        saveCurrentProgress(false);
+                        lastProgressSave = now;
+                    }
                     if (video.currentTime > 1) {
                         document.getElementById('error').style.display = 'none';
                     }
-                    if (stallWatchdogTimer && video.readyState >= 3) {
-                        clearTimeout(stallWatchdogTimer);
-                        stallWatchdogTimer = null;
+                    if (video.readyState >= 3) {
+                        if (stallWatchdogTimer) {
+                            clearTimeout(stallWatchdogTimer);
+                            stallWatchdogTimer = null;
+                        }
+                        if (qualityDropTimer) {
+                            clearTimeout(qualityDropTimer);
+                            qualityDropTimer = null;
+                        }
                     }
                     if (
                         autoplayEnabled &&
@@ -1067,9 +1116,9 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                         }
                         playNextEpisode();
                     }
-                });
+                }, { signal: mediaSignal });
 
-                // 起播看门狗：9 秒内未开始播放则先尝试代理，再自动切源
+                // 起播看门狗：夸克冷起播较慢放宽到 18 秒，其他源 10 秒
                 if (startupWatchdogTimer) clearTimeout(startupWatchdogTimer);
                 startupWatchdogTimer = setTimeout(() => {
                     if (!playbackStarted && !window.isSwitchingVideo) {
@@ -1092,7 +1141,7 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                             autoSwitchToNextSource(pendingResumeTime || 0, '线路起播超时');
                         }
                     }
-                }, 9000);
+                }, isAdapterStreamUrl ? 18000 : 10000);
 
                 hls.loadSource(url);
                 hls.attachMedia(video);
@@ -2374,8 +2423,8 @@ function startProgressSaveInterval() {
     progressSaveInterval = setInterval(saveCurrentProgress, 30000);
 }
 
-// 保存当前播放进度
-function saveCurrentProgress() {
+// 保存当前播放进度（云同步默认按 45 秒节流，暂停/切集/关页传 true 立即触发）
+function saveCurrentProgress(forceCloudSync = false) {
     if (!art || !art.video) return;
     const currentTime = art.video.currentTime;
     const duration = art.video.duration;
@@ -2389,26 +2438,30 @@ function saveCurrentProgress() {
         timestamp: Date.now()
     };
     try {
+        const isNewProgressKey = !localStorage.getItem(progressKey);
         localStorage.setItem(progressKey, JSON.stringify(progressData));
-        // 限制 videoProgress_* 条目上限为 50，淘汰最旧记录
-        try {
-            const keys = [];
-            for (let i = 0; i < localStorage.length; i++) {
-                const k = localStorage.key(i);
-                if (k && k.startsWith('videoProgress_')) {
-                    let ts = 0;
-                    try { ts = Number(JSON.parse(localStorage.getItem(k) || '{}').timestamp) || 0; } catch {}
-                    keys.push({ k, ts });
+        // 仅在新增条目或首次检查时扫描淘汰超量 videoProgress_*（上限 50）
+        if (isNewProgressKey || !hasCheckedProgressQuota) {
+            hasCheckedProgressQuota = true;
+            try {
+                const keys = [];
+                for (let i = 0; i < localStorage.length; i++) {
+                    const k = localStorage.key(i);
+                    if (k && k.startsWith('videoProgress_')) {
+                        let ts = 0;
+                        try { ts = Number(JSON.parse(localStorage.getItem(k) || '{}').timestamp) || 0; } catch {}
+                        keys.push({ k, ts });
+                    }
                 }
-            }
-            if (keys.length > 50) {
-                keys.sort((a, b) => a.ts - b.ts);
-                const toRemove = keys.length - 50;
-                for (let i = 0; i < toRemove; i++) {
-                    localStorage.removeItem(keys[i].k);
+                if (keys.length > 50) {
+                    keys.sort((a, b) => a.ts - b.ts);
+                    const toRemove = keys.length - 50;
+                    for (let i = 0; i < toRemove; i++) {
+                        localStorage.removeItem(keys[i].k);
+                    }
                 }
-            }
-        } catch {}
+            } catch {}
+        }
         // --- 新增：同步更新 viewingHistory 中的进度 ---
         try {
             const historyRaw = localStorage.getItem('viewingHistory');
@@ -2425,11 +2478,17 @@ function saveCurrentProgress() {
                         Math.abs((history[idx].playbackPosition || 0) - currentTime) > 2 ||
                         Math.abs((history[idx].duration || 0) - duration) > 2
                     ) {
+                        const now = Date.now();
                         history[idx].playbackPosition = currentTime;
                         history[idx].duration = duration;
-                        history[idx].timestamp = Date.now();
+                        history[idx].timestamp = now;
                         localStorage.setItem('viewingHistory', JSON.stringify(history));
-                        if (window.CloudSync && typeof window.CloudSync.schedulePush === 'function') {
+                        if (
+                            window.CloudSync &&
+                            typeof window.CloudSync.schedulePush === 'function' &&
+                            (forceCloudSync || (now - lastCloudProgressPushAt >= 45000))
+                        ) {
+                            lastCloudProgressPushAt = now;
                             window.CloudSync.schedulePush();
                         }
                     }

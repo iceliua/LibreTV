@@ -1200,3 +1200,74 @@ test('quark share save refreshes stoken on 403 and deduplicates concurrent in-fl
     assert.equal(tokenCalls, 2);
     assert.equal(saveCalls, 2);
 });
+
+test('/stream caches non-Range TS segments in caches.default across different signatures and bypasses cache for Range requests', async () => {
+    const prevCaches = globalThis.caches;
+    const store = new Map();
+    globalThis.caches = {
+        default: {
+            async match(req) {
+                const key = typeof req === 'string' ? req : req.url;
+                const hit = store.get(key);
+                return hit ? hit.clone() : undefined;
+            },
+            async put(req, res) {
+                const key = typeof req === 'string' ? req : req.url;
+                store.set(key, res.clone());
+            }
+        }
+    };
+
+    try {
+        let upstreamCalls = 0;
+        globalThis.fetch = async (url, opts = {}) => {
+            const u = String(url);
+            if (u === 'https://cdn.example/cached_seg.ts') {
+                upstreamCalls++;
+                const h = new Headers(opts.headers || {});
+                if (h.get('range')) {
+                    return new Response('PART', {
+                        status: 206,
+                        headers: { 'content-type': 'video/mp2t', 'content-range': 'bytes 0-3/100' }
+                    });
+                }
+                return new Response('FULL_SEGMENT_BODY', {
+                    status: 200,
+                    headers: { 'content-type': 'video/mp2t', 'content-length': '17' }
+                });
+            }
+            return new Response('not found', { status: 404 });
+        };
+
+        const secret = 'sec_edge_cache';
+        const env = { AUTH_TOKEN: 'tok_c', STREAM_SECRET: secret };
+        const target = 'https://cdn.example/cached_seg.ts';
+        const nowSec = Math.floor(Date.now() / 1000);
+        const exp1 = nowSec + 600;
+        const exp2 = nowSec + 1200;
+        const url1 = `https://adapter.example/stream?u=${encodeURIComponent(target)}&src=default&exp=${exp1}&sig=${hmacHex(secret, `${target}|default|${exp1}`)}`;
+        const url2 = `https://adapter.example/stream?u=${encodeURIComponent(target)}&src=default&exp=${exp2}&sig=${hmacHex(secret, `${target}|default|${exp2}`)}`;
+
+        // 1st request: MISS
+        const r1 = await worker.fetch(new Request(url1), env);
+        assert.equal(r1.status, 200);
+        assert.equal(r1.headers.get('x-adapter-cache'), 'MISS');
+        assert.equal(await r1.text(), 'FULL_SEGMENT_BODY');
+        assert.equal(upstreamCalls, 1);
+
+        // 2nd request with different exp/sig: HIT (same underlying target URL)
+        const r2 = await worker.fetch(new Request(url2), env);
+        assert.equal(r2.status, 200);
+        assert.equal(r2.headers.get('x-adapter-cache'), 'HIT');
+        assert.equal(await r2.text(), 'FULL_SEGMENT_BODY');
+        assert.equal(upstreamCalls, 1);
+
+        // Range request bypasses edge cache
+        const r3 = await worker.fetch(new Request(url2, { headers: { Range: 'bytes=0-3' } }), env);
+        assert.equal(r3.status, 206);
+        assert.equal(await r3.text(), 'PART');
+        assert.equal(upstreamCalls, 2);
+    } finally {
+        globalThis.caches = prevCaches;
+    }
+});
