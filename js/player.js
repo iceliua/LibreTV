@@ -124,6 +124,7 @@ let currentVideoUrl = ''; // 记录当前实际的视频URL
 let autoFailoverEnabled = true; // 自动切源开关（默认开启）
 let currentGroupSources = []; // 同片候选源列表（供自动切源与换源弹窗复用）
 let failedSourceCodes = new Set(); // 已失败/卡顿的源
+let lastExpiredRefreshKey = ''; // 防止 403 过期自动刷新死循环
 let stallWatchdogTimer = null;
 let startupWatchdogTimer = null;
 let pendingResumeTime = 0; // 自动切源后需要续播的秒数
@@ -314,8 +315,33 @@ function clearWatchdogs() {
 function getSafeCustomApiInfo(idx) {
     if (typeof getCustomApiInfo === 'function') return getCustomApiInfo(idx);
     const n = parseInt(idx, 10);
-    if (isNaN(n) || n < 0 || n >= customAPIs.length) return null;
-    return customAPIs[n];
+    if (isNaN(n) || n < 0) return null;
+    try {
+        const fresh = JSON.parse(localStorage.getItem('customAPIs') || '[]');
+        if (Array.isArray(fresh) && fresh[n]) return fresh[n];
+    } catch {}
+    if (n < customAPIs.length) return customAPIs[n];
+    return null;
+}
+
+async function tryRefreshExpiredAdapterUrl(resumePos) {
+    try {
+        const curParams = new URLSearchParams(window.location.search);
+        const srcCode = curParams.get('source') || localStorage.getItem('currentSourceCode') || localStorage.getItem('currentPlayingSource') || '';
+        const vid = curParams.get('id') || '';
+        const key = `${srcCode}::${vid}::${currentEpisodeIndex}`;
+        if (!srcCode || !vid || lastExpiredRefreshKey === key) return false;
+        lastExpiredRefreshKey = key;
+        pendingResumeTime = resumePos || 0;
+        if (typeof showToast === 'function') {
+            showToast('播放链接已过期，正在自动刷新...', 'info');
+        }
+        const prevUrl = currentVideoUrl;
+        await switchToResource(srcCode, vid, true);
+        return Boolean(currentVideoUrl && currentVideoUrl !== prevUrl);
+    } catch {
+        return false;
+    }
 }
 
 function escapePlayerHtml(str) {
@@ -1133,8 +1159,18 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
 
                     // 播放中途致命错误恢复（之前仅处理 !playbackStarted 导致中途断流永久卡死）
                     if (playbackStarted) {
+                        const httpCode = Number(data?.response?.code || data?.networkDetails?.status || 0);
                         switch (data.type) {
                             case Hls.ErrorTypes.NETWORK_ERROR:
+                                if (httpCode === 403 && isAdapterStreamUrl) {
+                                    if (!errorDisplayed) {
+                                        errorDisplayed = true;
+                                        tryRefreshExpiredAdapterUrl(video.currentTime || pendingResumeTime || 0).then(ok => {
+                                            if (!ok) showError('夸克播放链接已过期，请返回首页重新点开该影片');
+                                        });
+                                    }
+                                    break;
+                                }
                                 if (midStreamNetRetries < 2) {
                                     midStreamNetRetries++;
                                     hls.startLoad();
@@ -1178,8 +1214,18 @@ function initPlayer(videoUrl, hasTriedProxy = false) {
                     }
 
                     // 起播前致命错误
+                    const preStartHttpCode = Number(data?.response?.code || data?.networkDetails?.status || 0);
                     switch (data.type) {
                         case Hls.ErrorTypes.NETWORK_ERROR:
+                            if (preStartHttpCode === 403 && isAdapterStreamUrl) {
+                                if (!errorDisplayed) {
+                                    errorDisplayed = true;
+                                    tryRefreshExpiredAdapterUrl(video.currentTime || pendingResumeTime || 0).then(ok => {
+                                        if (!ok) showError('夸克播放链接已过期，请返回首页重新点开该影片');
+                                    });
+                                }
+                                break;
+                            }
                             if (!proxyFallbackTriggered && !isProxiedUrl && !isAdapterStreamUrl && /^https?:\/\//i.test(url)) {
                                 proxyFallbackTriggered = true;
                                 const proxyBuilder = window.ProxyAuth?.addAuthToProxyUrl

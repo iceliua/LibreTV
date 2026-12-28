@@ -3,7 +3,7 @@
 // 支持：MacCMS JSON 清洗优选 / MacCMS XML 转 JSON / 自定义 JSON 字段映射 / 多源聚合 / 签名 M3U8 播放反代
 // 可直接粘贴到 Cloudflare Workers 网页编辑器，或通过 wrangler deploy 部署。
 
-const VERSION = '1.2.2';
+const VERSION = '1.2.3';
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
 const QUARK_API_BASE = 'https://drive-pc.quark.cn/1/clouddrive';
 const QUARK_DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
@@ -13,6 +13,7 @@ const DEFAULT_QUARK_CACHE_DIR = 'LibreTV缓存';
 const DEFAULT_QUARK_CACHE_MAX = 15;
 const VIDEO_EXT_RE = /\.(mp4|mkv|webm|mov|m4v|ts|flv|m3u8|avi|wmv)$/i;
 const DEFAULT_STREAM_TTL_SEC = 6 * 3600;
+const DEFAULT_RESOLVER_TTL_SEC = 30 * 86400;
 const RESOLVED_URL_TTL_MS = 120 * 1000;
 const RESOLVED_URL_CACHE_MAX = 64;
 const ALIST_TOKEN_TTL_MS = 12 * 3600 * 1000;
@@ -31,6 +32,7 @@ const alistTokenCache = new Map();
 const quarkStokenCache = new Map();
 const quarkCacheDirCache = new Map();
 const quarkSavedShareCache = new Map();
+const quarkSaveInFlight = new Map();
 
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
@@ -504,6 +506,7 @@ function loadConfig(env = {}) {
         streamSecret,
         globalProxyStream: String(env.PROXY_PLAY_URLS || '').toLowerCase() === 'true',
         streamTtlSec: clampInt(env.STREAM_TTL_SEC, DEFAULT_STREAM_TTL_SEC, 60, 86400),
+        resolverTtlSec: clampInt(env.RESOLVER_TTL_SEC, DEFAULT_RESOLVER_TTL_SEC, 300, 365 * 86400),
         filterAdult: String(env.FILTER_ADULT || '').toLowerCase() !== 'false',
         lockFilterAdult: String(env.LOCK_FILTER_ADULT || '').toLowerCase() === 'true'
     };
@@ -752,7 +755,7 @@ async function signStreamUrl(rawUrl, sourceKey, ctx) {
 
 async function signResolverStreamUrl(mode, ref, sourceKey, ctx, extraParams = {}) {
     const secret = getStreamSecret(ctx.config);
-    const exp = Math.floor(Date.now() / 1000) + ctx.config.streamTtlSec;
+    const exp = Math.floor(Date.now() / 1000) + ctx.config.resolverTtlSec;
     const payload = `mode:${mode}|${ref}|${sourceKey}|${exp}`;
     const sig = await hmacSignHex(secret, payload);
     const qp = new URLSearchParams();
@@ -2021,95 +2024,117 @@ async function ensureQuarkShareFileSaved(pwdId, passcode, shareFid, shareFidToke
     const cachedFid = getCachedMapEntry(quarkSavedShareCache, cacheKey);
     if (cachedFid) return cachedFid;
 
-    const timeoutMs = Math.max(config.timeoutMs, 8000);
-    const cacheDirFid = await ensureQuarkCacheDir(source, timeoutMs);
-
-    const listCacheDir = async () => {
-        const resp = await fetchWithTimeout(
-            `${QUARK_API_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(cacheDirFid)}&_page=1&_size=100&_fetch_total=1&_sort=updated_at:desc`,
-            { method: 'GET', headers: buildQuarkHeaders(source), redirect: 'follow' },
-            timeoutMs
-        );
-        if (!resp.ok) return [];
-        const json = await resp.json().catch(() => null);
-        return Array.isArray(json?.data?.list) ? json.data.list : [];
-    };
-
-    const existingRows = await listCacheDir();
-    if (fileName) {
-        const matched = existingRows.find(r => isQuarkVideoItem(r) && String(r.file_name || '') === fileName);
-        if (matched?.fid) {
-            const fid = String(matched.fid);
-            setCachedMapEntry(quarkSavedShareCache, cacheKey, fid, QUARK_SAVED_TTL_MS, QUARK_SAVED_MAX);
-            return fid;
-        }
+    if (quarkSaveInFlight.has(cacheKey)) {
+        return await quarkSaveInFlight.get(cacheKey);
     }
 
-    const { stoken } = await getQuarkShareToken(pwdId, passcode, source, timeoutMs);
-    const saveResp = await fetchWithTimeout(
-        `${QUARK_API_BASE}/share/sharepage/save?pr=ucpro&fr=pc`,
-        {
-            method: 'POST',
-            headers: buildQuarkHeaders(source, { 'Content-Type': 'application/json' }),
-            body: JSON.stringify({
-                fid_list: [shareFid],
-                fid_token_list: [shareFidToken],
-                to_pdir_fid: cacheDirFid,
-                pwd_id: pwdId,
-                stoken,
-                pdir_fid: '0',
-                scene: 'link'
-            }),
-            redirect: 'follow'
-        },
-        timeoutMs
-    );
-    if (!saveResp.ok) throw new Error(`夸克自动转存失败: HTTP ${saveResp.status}`);
-    const saveJson = await saveResp.json().catch(() => null);
-    let savedFid = String(saveJson?.data?.save_as?.save_as_top_fids?.[0] || '').trim();
-    const taskId = String(saveJson?.data?.task_id || '').trim();
+    const taskPromise = (async () => {
+        const timeoutMs = Math.max(config.timeoutMs, 8000);
+        const cacheDirFid = await ensureQuarkCacheDir(source, timeoutMs);
 
-    if (!savedFid && taskId) {
-        for (let i = 0; i < 12; i++) {
-            await sleep(350);
-            const taskResp = await fetchWithTimeout(
-                `${QUARK_API_BASE}/task?pr=ucpro&fr=pc&task_id=${encodeURIComponent(taskId)}&retry_index=${i}`,
+        const listCacheDir = async () => {
+            const resp = await fetchWithTimeout(
+                `${QUARK_API_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(cacheDirFid)}&_page=1&_size=100&_fetch_total=1&_sort=updated_at:desc`,
                 { method: 'GET', headers: buildQuarkHeaders(source), redirect: 'follow' },
                 timeoutMs
             );
-            if (!taskResp.ok) continue;
-            const taskJson = await taskResp.json().catch(() => null);
-            const status = Number(taskJson?.data?.status);
-            const fids = taskJson?.data?.save_as?.save_as_top_fids;
-            if (Array.isArray(fids) && fids[0]) {
-                savedFid = String(fids[0]);
-            }
-            if (status === 2) break;
-            if (status === 3) {
-                throw new Error(`夸克转存任务失败: ${taskJson?.data?.task_title || taskJson?.message || '未知错误'}`);
+            if (!resp.ok) return [];
+            const json = await resp.json().catch(() => null);
+            return Array.isArray(json?.data?.list) ? json.data.list : [];
+        };
+
+        const existingRows = await listCacheDir();
+        if (fileName) {
+            const matched = existingRows.find(r => isQuarkVideoItem(r) && String(r.file_name || '') === fileName);
+            if (matched?.fid) {
+                const fid = String(matched.fid);
+                setCachedMapEntry(quarkSavedShareCache, cacheKey, fid, QUARK_SAVED_TTL_MS, QUARK_SAVED_MAX);
+                return fid;
             }
         }
+
+        const doSave = async (stoken) => fetchWithTimeout(
+            `${QUARK_API_BASE}/share/sharepage/save?pr=ucpro&fr=pc`,
+            {
+                method: 'POST',
+                headers: buildQuarkHeaders(source, { 'Content-Type': 'application/json' }),
+                body: JSON.stringify({
+                    fid_list: [shareFid],
+                    fid_token_list: [shareFidToken],
+                    to_pdir_fid: cacheDirFid,
+                    pwd_id: pwdId,
+                    stoken,
+                    pdir_fid: '0',
+                    scene: 'link'
+                }),
+                redirect: 'follow'
+            },
+            timeoutMs
+        );
+
+        let { stoken } = await getQuarkShareToken(pwdId, passcode, source, timeoutMs);
+        let saveResp = await doSave(stoken);
+        if (saveResp.status === 403 || saveResp.status === 400) {
+            try { await saveResp.body?.cancel(); } catch {}
+            quarkStokenCache.delete(`${pwdId}:${passcode || ''}`);
+            await sleep(300);
+            ({ stoken } = await getQuarkShareToken(pwdId, passcode, source, timeoutMs));
+            saveResp = await doSave(stoken);
+        }
+        if (!saveResp.ok) throw new Error(`夸克自动转存失败: HTTP ${saveResp.status}`);
+        const saveJson = await saveResp.json().catch(() => null);
+        let savedFid = String(saveJson?.data?.save_as?.save_as_top_fids?.[0] || '').trim();
+        const taskId = String(saveJson?.data?.task_id || '').trim();
+
+        if (!savedFid && taskId) {
+            for (let i = 0; i < 12; i++) {
+                await sleep(350);
+                const taskResp = await fetchWithTimeout(
+                    `${QUARK_API_BASE}/task?pr=ucpro&fr=pc&task_id=${encodeURIComponent(taskId)}&retry_index=${i}`,
+                    { method: 'GET', headers: buildQuarkHeaders(source), redirect: 'follow' },
+                    timeoutMs
+                );
+                if (!taskResp.ok) continue;
+                const taskJson = await taskResp.json().catch(() => null);
+                const status = Number(taskJson?.data?.status);
+                const fids = taskJson?.data?.save_as?.save_as_top_fids;
+                if (Array.isArray(fids) && fids[0]) {
+                    savedFid = String(fids[0]);
+                }
+                if (status === 2) break;
+                if (status === 3) {
+                    throw new Error(`夸克转存任务失败: ${taskJson?.data?.task_title || taskJson?.message || '未知错误'}`);
+                }
+            }
+        }
+
+        if (!savedFid) {
+            const afterRows = await listCacheDir();
+            const found = (fileName ? afterRows.find(r => isQuarkVideoItem(r) && String(r.file_name || '') === fileName) : null) ||
+                afterRows.find(isQuarkVideoItem);
+            if (found?.fid) savedFid = String(found.fid);
+        }
+
+        if (!savedFid) {
+            throw new Error('夸克自动转存未返回新文件 ID（可能是分享失效或网盘空间不足）');
+        }
+
+        setCachedMapEntry(quarkSavedShareCache, cacheKey, savedFid, QUARK_SAVED_TTL_MS, QUARK_SAVED_MAX);
+
+        const cleanupPromise = cleanupQuarkCacheDir(cacheDirFid, savedFid, source, timeoutMs).catch(() => {});
+        if (execCtx && typeof execCtx.waitUntil === 'function') {
+            execCtx.waitUntil(cleanupPromise);
+        }
+
+        return savedFid;
+    })();
+
+    quarkSaveInFlight.set(cacheKey, taskPromise);
+    try {
+        return await taskPromise;
+    } finally {
+        quarkSaveInFlight.delete(cacheKey);
     }
-
-    if (!savedFid) {
-        const afterRows = await listCacheDir();
-        const found = (fileName ? afterRows.find(r => isQuarkVideoItem(r) && String(r.file_name || '') === fileName) : null) ||
-            afterRows.find(isQuarkVideoItem);
-        if (found?.fid) savedFid = String(found.fid);
-    }
-
-    if (!savedFid) {
-        throw new Error('夸克自动转存未返回新文件 ID（可能是分享失效或网盘空间不足）');
-    }
-
-    setCachedMapEntry(quarkSavedShareCache, cacheKey, savedFid, QUARK_SAVED_TTL_MS, QUARK_SAVED_MAX);
-
-    const cleanupPromise = cleanupQuarkCacheDir(cacheDirFid, savedFid, source, timeoutMs).catch(() => {});
-    if (execCtx && typeof execCtx.waitUntil === 'function') {
-        execCtx.waitUntil(cleanupPromise);
-    }
-
-    return savedFid;
 }
 
 async function fetchQuarkHlsVariants(fid, source, timeoutMs) {
@@ -2852,8 +2877,9 @@ async function handleStreamProxy(request, url, config, execCtx = null) {
     const exp = parseInt(expStr, 10);
     const nowSec = Math.floor(Date.now() / 1000);
     if (!Number.isFinite(exp) || exp < nowSec) {
-        return jsonResponse({ error: '流代理签名已过期' }, 403);
+        return jsonResponse({ error: '流代理签名已过期', code: 'STREAM_EXPIRED' }, 403);
     }
+    const childExp = Math.min(exp, nowSec + config.streamTtlSec);
 
     const secret = getStreamSecret(config);
     const signPayload = mode ? `mode:${mode}|${ref}|${sourceKey}|${exp}` : `${targetUrlParam}|${sourceKey}|${exp}`;
@@ -2926,8 +2952,8 @@ async function handleStreamProxy(request, url, config, execCtx = null) {
                 if (!v?.url || isBlockedTargetUrl(v.url)) continue;
                 const bw = v.bitrateKbps > 0 ? Math.round(v.bitrateKbps * 1000) : (defaultBw[v.resolution] || 1500000);
                 const resAttr = (v.width > 0 && v.height > 0) ? `,RESOLUTION=${v.width}x${v.height}` : '';
-                const sigV = await hmacSignHexWithKey(cryptoKey, `${v.url}|${sourceKey}|${exp}`);
-                const signedVarUrl = `${url.origin}/stream?u=${encodeURIComponent(v.url)}&src=${encodeURIComponent(sourceKey)}&exp=${exp}&sig=${sigV}`;
+                const sigV = await hmacSignHexWithKey(cryptoKey, `${v.url}|${sourceKey}|${childExp}`);
+                const signedVarUrl = `${url.origin}/stream?u=${encodeURIComponent(v.url)}&src=${encodeURIComponent(sourceKey)}&exp=${childExp}&sig=${sigV}`;
                 masterLines.push(`#EXT-X-STREAM-INF:BANDWIDTH=${bw}${resAttr}`);
                 masterLines.push(signedVarUrl);
             }
@@ -2953,12 +2979,16 @@ async function handleStreamProxy(request, url, config, execCtx = null) {
     const range = request.headers.get('Range');
     if (range) reqHeaders.set('Range', range);
 
+    const isLikelyM3u8Target = forceM3u8Check || /\.m3u8(?:$|\?)/i.test(targetUrl);
+    const upstreamTimeoutMs = isLikelyM3u8Target ? 10000 : 12000;
+    const resolvedCacheKey = mode ? `${sourceKey}:${mode}:${ref}` : '';
+
     let resp;
     let finalUrl;
     let lastFetchErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
         try {
-            ({ resp, finalUrl } = await fetchWithSafeRedirects(targetUrl, reqHeaders, Math.max(config.timeoutMs, 20000)));
+            ({ resp, finalUrl } = await fetchWithSafeRedirects(targetUrl, reqHeaders, upstreamTimeoutMs));
             lastFetchErr = null;
             if (resp.status >= 500 && attempt === 0) {
                 try { await resp.body?.cancel(); } catch {}
@@ -2978,10 +3008,12 @@ async function handleStreamProxy(request, url, config, execCtx = null) {
         }
     }
     if (lastFetchErr) {
+        if (resolvedCacheKey) resolvedUrlCache.delete(resolvedCacheKey);
         return jsonResponse({ error: `流代理请求失败: ${lastFetchErr?.message || lastFetchErr}` }, 502);
     }
 
     if (!resp.ok && resp.status !== 206) {
+        if (resolvedCacheKey) resolvedUrlCache.delete(resolvedCacheKey);
         return jsonResponse({ error: `上游媒体响应异常: HTTP ${resp.status}` }, resp.status);
     }
 
@@ -3000,7 +3032,7 @@ async function handleStreamProxy(request, url, config, execCtx = null) {
                 finalUrl,
                 sourceKey,
                 { config, origin: url.origin },
-                exp
+                childExp
             );
             const headers = new Headers(getCorsHeaders());
             headers.set('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
